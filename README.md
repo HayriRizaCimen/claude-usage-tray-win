@@ -4,7 +4,7 @@ An ultra-lightweight Windows system tray app that shows your Claude usage in a s
 
 ![Preview](preview.png)
 
-- Single ~180 KB `.exe`, ~10–15 MB RAM.
+- Single ~180 KB `.exe`, ~10–15 MB RAM. Download it from [Releases](https://github.com/HayriRizaCimen/claude-usage-tray-win/releases).
 - Data: reads the Claude Code OAuth token from `~/.claude/.credentials.json` (read-only) and queries the `api.anthropic.com` usage endpoint every 5 minutes. No data is sent to any third-party server.
 - Colors (per line): 0–60% yellow, 60–85% orange, 85%+ red.
 - A spinner shows while refreshing. On errors it retries after 1 minute; on 429 (rate limit) after 5 minutes.
@@ -54,3 +54,7 @@ dotnet publish -c Release -o publish-standalone -p:SelfContained=true
 - If the access token expires, the icon shows `!`; opening Claude Code once refreshes the token. The app does not refresh the token itself, to avoid corrupting Claude Code's credentials file.
 - The endpoint used (`/api/oauth/usage`) is an undocumented, internal Anthropic endpoint and may change without notice.
 - This project is not an official Anthropic product and is not affiliated with Anthropic.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
