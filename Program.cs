@@ -1,6 +1,6 @@
-// Claude Usage Monitor — Windows sistem tepsisinde 5 saatlik Claude kullanım yüzdesini gösterir.
-// Veri yalnızca ~/.claude/.credentials.json içindeki OAuth token ile api.anthropic.com'dan çekilir.
-// Token dosyası yalnızca OKUNUR; uygulama hiçbir dosyaya kimlik bilgisi yazmaz.
+// Claude Usage Monitor — shows Claude usage (5-hour session and weekly) in the Windows system tray.
+// Data is fetched only from api.anthropic.com using the OAuth token in ~/.claude/.credentials.json.
+// The credentials file is READ-ONLY; the app never writes credentials anywhere.
 
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
@@ -18,14 +18,14 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
-        // --preview çıktı.png ["Font" ...] : ikon örneklerini PNG'ye çizer ve çıkar. Ağ isteği yok.
+        // --preview out.png ["Font" ...] : renders sample icons to a PNG and exits. No network requests.
         if (args.Length >= 2 && args[0] == "--preview")
         {
             Preview.WritePng(args[1], args[2..]);
             return;
         }
 
-        // --demo 17 31 : tepside sahte değerlerle çalışır. Ağ isteği yok; asıl uygulamayla aynı anda açılabilir.
+        // --demo 17 31 : runs in the tray with fake values. No network requests; can run alongside the real app.
         UsageSnapshot? demo = null;
         if (args.Length >= 1 && args[0] == "--demo")
         {
@@ -35,7 +35,7 @@ internal static class Program
             demo = new UsageSnapshot(s, now.AddHours(1).AddMinutes(8), w, now.AddDays(5).AddHours(1));
         }
 
-        // --font "Ad" : rakam yazı tipini değiştirir (demo ile farklı fontları yan yana denemek için).
+        // --font "Name" : changes the digit font (to compare fonts side by side in demo mode).
         int fi = Array.IndexOf(args, "--font");
         string? fontName = fi >= 0 && fi + 1 < args.Length ? args[fi + 1] : null;
         if (fontName is not null) TrayTile.DigitFont = TrayTile.PickFont(fontName, "Segoe UI");
@@ -43,7 +43,7 @@ internal static class Program
         string mutexName = demo is null ? @"Local\ClaudeUsageMonitor.SingleInstance"
                                         : @"Local\ClaudeUsageMonitor.Demo." + (fontName ?? "default");
         using var mutex = new Mutex(true, mutexName, out bool isNew);
-        if (!isNew) return; // zaten çalışıyor
+        if (!isNew) return; // already running
 
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
         Application.EnableVisualStyles();
@@ -65,11 +65,11 @@ internal sealed class TrayContext : ApplicationContext
     private static readonly TimeSpan ManualCooldown = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan MinSpinnerTime = TimeSpan.FromMilliseconds(700);
 
-    // Renkler: koyu kutucuk; rakam normalde sarı, uyarıda turuncu, kritikte kırmızı.
+    // Colors: dark tile; digits yellow normally, orange on warning, red when critical.
     internal static readonly Color TileBg = Color.FromArgb(30, 30, 30);
-    internal static readonly Color DigitNormal = Color.FromArgb(255, 232, 60);   // parlak sarı
-    private static readonly Color DigitWarning = Color.FromArgb(255, 170, 70);   // parlak turuncu
-    private static readonly Color DigitCritical = Color.FromArgb(255, 105, 105); // parlak kırmızı
+    internal static readonly Color DigitNormal = Color.FromArgb(255, 232, 60);   // bright yellow
+    private static readonly Color DigitWarning = Color.FromArgb(255, 170, 70);   // bright orange
+    private static readonly Color DigitCritical = Color.FromArgb(255, 105, 105); // bright red
     private static readonly Color DigitIdle = Color.FromArgb(150, 150, 150);
 
     private readonly TrayTile _tile;
@@ -90,12 +90,12 @@ internal sealed class TrayContext : ApplicationContext
     public TrayContext(UsageSnapshot? demo = null)
     {
         _demo = demo;
-        _startupItem = new ToolStripMenuItem("Windows Başlangıcında Çalıştır", null, (_, _) => ToggleStartup())
+        _startupItem = new ToolStripMenuItem("Run at Windows Startup", null, (_, _) => ToggleStartup())
         {
             Checked = IsStartupEnabled()
         };
 
-        // Menünün üstünde hesap bilgisi: plan (kalın) ve e-posta. Menü her açıldığında yerel dosyalardan tazelenir.
+        // Account info at the top of the menu: plan (bold) and email. Refreshed from local files each time the menu opens.
         var planLabel = new ToolStripLabel { Font = new Font(SystemFonts.MenuFont ?? Control.DefaultFont, FontStyle.Bold) };
         var emailLabel = new ToolStripLabel { ForeColor = SystemColors.GrayText };
 
@@ -107,12 +107,12 @@ internal sealed class TrayContext : ApplicationContext
         {
             var info = AccountInfo.Read();
             planLabel.Text = (info.Plan ?? "Claude") + (_demo is null ? "" : " (demo)");
-            emailLabel.Text = info.Email ?? "(e-posta bulunamadı)";
+            emailLabel.Text = info.Email ?? "(email not found)";
         };
-        menu.Items.Add(new ToolStripMenuItem("Şimdi Yenile", null, async (_, _) => await RefreshAsync(manual: true)));
+        menu.Items.Add(new ToolStripMenuItem("Refresh Now", null, async (_, _) => await RefreshAsync(manual: true)));
         menu.Items.Add(_startupItem);
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add(new ToolStripMenuItem("Çıkış", null, (_, _) => ExitThread()));
+        menu.Items.Add(new ToolStripMenuItem("Exit", null, (_, _) => ExitThread()));
 
         _tile = new TrayTile(menu, OnTileClick);
 
@@ -120,12 +120,12 @@ internal sealed class TrayContext : ApplicationContext
         _pollTimer.Tick += async (_, _) => await RefreshAsync(manual: false);
         _pollTimer.Start();
 
-        // Kalan süre tooltip'te canlı kalsın diye dakikada bir yalnızca metni günceller (ağ isteği yok).
+        // Updates only the tooltip text every minute so the remaining time stays current (no network request).
         _tooltipTimer = new System.Windows.Forms.Timer { Interval = 60_000 };
         _tooltipTimer.Tick += (_, _) => UpdateTooltip();
         _tooltipTimer.Start();
 
-        // Spinner yalnızca yenileme sürerken çalışır.
+        // The spinner runs only while a refresh is in progress.
         _spinTimer = new System.Windows.Forms.Timer { Interval = 70 };
         _spinTimer.Tick += (_, _) =>
         {
@@ -150,13 +150,13 @@ internal sealed class TrayContext : ApplicationContext
     private async Task RefreshAsync(bool manual)
     {
         if (_busy) return;
-        if (manual && DateTimeOffset.Now - _lastAttempt < ManualCooldown) return; // 429'u önlemek için
+        if (manual && DateTimeOffset.Now - _lastAttempt < ManualCooldown) return; // avoid 429
 
         _busy = true;
         _lastAttempt = DateTimeOffset.Now;
         if (manual)
         {
-            // Manuel yenilemeden sonra otomatik sayaç baştan başlasın.
+            // Restart the automatic timer after a manual refresh.
             _pollTimer.Stop();
             _pollTimer.Start();
         }
@@ -165,7 +165,7 @@ internal sealed class TrayContext : ApplicationContext
 
         try
         {
-            // Spinner fark edilsin diye en az ~0.7 sn gösterilir.
+            // Show the spinner for at least ~0.7 s so it is noticeable.
             var fetch = _demo is null ? _client.FetchAsync() : Task.FromResult(_demo);
             await Task.WhenAll(fetch, Task.Delay(MinSpinnerTime)).ContinueWith(_ => { });
             _last = await fetch;
@@ -176,7 +176,7 @@ internal sealed class TrayContext : ApplicationContext
         catch (Exception ex)
         {
             _error = ex is UsageException ue ? ue.Message : "Connection error";
-            // 429: sunucuyu daha fazla zorlamamak için normal 5 dk aralık; diğer hatalarda (ağ yok vb.) 1 dk.
+            // 429: use the normal 5 min interval to avoid hammering the server; other errors (no network etc.) retry in 1 min.
             SetPollInterval(ex is UsageException { RateLimited: true } ? PollInterval : RetryInterval);
         }
         finally
@@ -205,7 +205,7 @@ internal sealed class TrayContext : ApplicationContext
         }
         else
         {
-            // Üst satır: 5 saatlik, alt satır: haftalık — her biri kendi eşik rengiyle.
+            // Top line: 5-hour, bottom line: weekly — each with its own threshold color.
             _tile.DrawLines(TileBg, Line(_last.SessionPercent), Line(_last.WeeklyPercent));
         }
         UpdateTooltip();
@@ -221,7 +221,7 @@ internal sealed class TrayContext : ApplicationContext
 
     private void UpdateTooltip()
     {
-        if (_busy) return; // yenilenirken "Updating…" kalsın
+        if (_busy) return; // keep "Updating…" while refreshing
         string text;
         if (_last is null) text = _error ?? "Loading…";
         else
@@ -232,7 +232,7 @@ internal sealed class TrayContext : ApplicationContext
                 (_error is not null ? $"⚠ {_error}" : $"update: {_lastUpdated:HH:mm}");
         }
         if (_demo is not null) text = $"[{TrayTile.DigitFont.Name}]\n" + text;
-        _tile.Text = text.Length > 127 ? text[..127] : text; // NotifyIcon.Text sınırı
+        _tile.Text = text.Length > 127 ? text[..127] : text; // NotifyIcon.Text limit
     }
 
     private static string Pct(double? p) => p is double v ? $"{Math.Round(v):0}%" : "—";
@@ -247,7 +247,7 @@ internal sealed class TrayContext : ApplicationContext
         return $"{Math.Max(1, left.Minutes)}m";
     }
 
-    // --- Başlangıçta çalıştırma ------------------------------------------------------------
+    // --- Run at Windows startup -----------------------------------------------------------
 
     private static bool IsStartupEnabled()
     {
@@ -283,10 +283,10 @@ internal sealed class TrayContext : ApplicationContext
     }
 }
 
-/// <summary>Tepsi ikonu: koyu yuvarlak köşeli kutucuk üzerine kutuyu dolduran rakamlar veya spinner.</summary>
+/// <summary>Tray icon: dark rounded tile with digits filling the tile, or a spinner.</summary>
 internal sealed class TrayTile : IDisposable
 {
-    /// <summary>Rakam yazı tipi: ince ve sade. Bulunamazsa sıradaki aday kullanılır.</summary>
+    /// <summary>Digit font. Falls back to the next candidate if not found.</summary>
     public static FontFamily DigitFont { get; set; } = PickFont("Segoe UI Semibold", "Segoe UI", "Arial");
 
     private readonly NotifyIcon _icon;
@@ -316,8 +316,8 @@ internal sealed class TrayTile : IDisposable
         SetBitmap(RenderSpinner(SystemInformation.SmallIconSize, background, color, angle));
 
     /// <summary>
-    /// 1 veya 2 satırı üst üste çizer. Alt/üst boşluk yok: rakamlar kutunun en üstünden en altına kadar uzanır,
-    /// iki satır arasında yalnızca 1 px aralık kalır. Tüm satırlar aynı ölçekte.
+    /// Draws 1 or 2 lines stacked. No top/bottom padding: digits span the full tile height,
+    /// with only a 1 px gap between the two lines. All lines use the same scale.
     /// </summary>
     public static Bitmap RenderLines(Size size, Color background, FontFamily font, (string Text, Color Color)[] lines)
     {
@@ -367,7 +367,7 @@ internal sealed class TrayTile : IDisposable
         return bmp;
     }
 
-    /// <summary>Dönen yay: yenileme sürerken gösterilir.</summary>
+    /// <summary>Rotating arc shown while a refresh is in progress.</summary>
     public static Bitmap RenderSpinner(Size size, Color background, Color color, float angle)
     {
         var bmp = NewCanvas(size, background, out var g);
@@ -431,14 +431,14 @@ internal sealed class TrayTile : IDisposable
     }
 }
 
-// --- Önizleme: ağ isteği atmadan ikonları PNG olarak çizer ------------------------------------
+// --- Preview: renders icons to a PNG without any network request ------------------------------
 
 internal static class Preview
 {
     /// <summary>
-    /// Kullanım: ClaudeUsageMonitor.exe --preview çıktı.png ["Font 1" "Font 2" ...]
-    /// Her satır bir yazı tipi; sütunlar örnek değerler ve spinner. Görev çubuğu mavisi zemin üzerinde,
-    /// her ikon gerçek 16 px boyutunda çizilip piksel piksel büyütülür; altta gerçek boyutlu hali de var.
+    /// Usage: ClaudeUsageMonitor.exe --preview out.png ["Font 1" "Font 2" ...]
+    /// One row per font; columns are sample values and the spinner, on a taskbar-blue background.
+    /// Each icon is drawn at the real 16 px size and scaled up pixel by pixel; the actual size is shown on the right.
     /// </summary>
     public static void WritePng(string outPath, string[] fonts)
     {
@@ -467,7 +467,7 @@ internal static class Preview
         {
             FontFamily family;
             try { family = new FontFamily(name); }
-            catch (ArgumentException) { g.DrawString($"{name} (yok)", labelFont, Brushes.Gray, 12, y + cell / 2 - 8); y += rowH; continue; }
+            catch (ArgumentException) { g.DrawString($"{name} (not installed)", labelFont, Brushes.Gray, 12, y + cell / 2 - 8); y += rowH; continue; }
 
             g.DrawString(name, labelFont, Brushes.White, 12, y + cell / 2 - 8);
             int x = labelW;
@@ -482,7 +482,7 @@ internal static class Preview
                 g.DrawImage(bmp, new Rectangle(x, y, cell, cell));
                 x += cell + gapPx;
             }
-            // Gerçek boyut (16 px), görev çubuğundaki gibi
+            // Actual size (16 px), as on the taskbar
             x += 20;
             foreach (var bmp in bitmaps)
             {
@@ -498,7 +498,7 @@ internal static class Preview
     }
 }
 
-// --- Anthropic kullanım uç noktası istemcisi -------------------------------------------------
+// --- Anthropic usage endpoint client ----------------------------------------------------------
 
 internal sealed class UsageException(string message, bool rateLimited = false) : Exception(message)
 {
@@ -571,7 +571,7 @@ internal sealed class UsageClient : IDisposable
 
         try
         {
-            // Claude Code dosyayı yazarken kilitli olabilir; paylaşımlı okuma kullan.
+            // Claude Code may be writing the file; open with shared read access.
             using var fs = new FileStream(CredentialsPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             using var doc = JsonDocument.Parse(fs);
             if (doc.RootElement.TryGetProperty("claudeAiOauth", out var oauth) &&
@@ -592,7 +592,7 @@ internal sealed class UsageClient : IDisposable
     public void Dispose() => _http.Dispose();
 }
 
-// --- Hesap bilgisi (yalnızca yerel dosyalardan, ağ isteği yok) ---------------------------------
+// --- Account info (local files only, no network request) ---------------------------------------
 
 internal static class AccountInfo
 {
@@ -600,7 +600,7 @@ internal static class AccountInfo
     private static readonly string CredentialsPath = Path.Combine(Home, ".claude", ".credentials.json");
     private static readonly string ConfigPath = Path.Combine(Home, ".claude.json");
 
-    // ~/.claude.json büyük olabilir; yalnızca değiştiğinde yeniden okunur.
+    // ~/.claude.json can be large; it is re-read only when it changes.
     private static DateTime _configStamp;
     private static string? _email;
 
@@ -617,7 +617,7 @@ internal static class AccountInfo
             if (string.IsNullOrEmpty(sub)) return null;
 
             string name = "Claude " + char.ToUpperInvariant(sub[0]) + sub[1..];
-            // Örn. default_claude_max_20x → "Claude Max 20x"
+            // e.g. default_claude_max_20x → "Claude Max 20x"
             var mult = System.Text.RegularExpressions.Regex.Match(tier, @"(\d+x)$");
             if (mult.Success) name += " " + mult.Groups[1].Value;
             return name;
@@ -648,7 +648,7 @@ internal static class AccountInfo
     }
 }
 
-// --- Yardımcılar ---------------------------------------------------------------------------
+// --- Helpers ---------------------------------------------------------------------------------
 
 internal static class NativeMethods
 {
@@ -666,7 +666,7 @@ internal static class NativeMethods
 
 internal static class MemoryHelper
 {
-    /// <summary>Her yenilemeden sonra GC yapıp çalışma kümesini OS'a geri verir (Görev Yöneticisi'nde düşük RAM).</summary>
+    /// <summary>After each refresh, runs a GC and returns the working set to the OS (low RAM in Task Manager).</summary>
     public static void Trim()
     {
         GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);

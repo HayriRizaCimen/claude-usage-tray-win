@@ -11,7 +11,7 @@
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <Version>1.0.0</Version>
 
-    <!-- Tek dosya .exe -->
+    <!-- Single-file .exe -->
     <PublishSingleFile>true</PublishSingleFile>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <SelfContained>false</SelfContained>
@@ -19,9 +19,9 @@
     <EnableCompressionInSingleFile Condition="'$(SelfContained)' == 'true'">true</EnableCompressionInSingleFile>
     <DebugType>none</DebugType>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
-    <SatelliteResourceLanguages>tr</SatelliteResourceLanguages>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
 
-    <!-- Düşük RAM: workstation GC, eşzamanlı GC kapalı, bellek kullanımı sıkı -->
+    <!-- Low RAM: workstation GC, concurrent GC off, conservative memory use -->
     <ServerGarbageCollection>false</ServerGarbageCollection>
     <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
     <TieredPGO>false</TieredPGO>
@@ -30,7 +30,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <!-- GC'yi küçük heap ile çalışmaya zorlar -->
+    <!-- Forces the GC to keep the heap small -->
     <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="9" />
     <RuntimeHostConfigurationOption Include="System.GC.RetainVM" Value="false" />
   </ItemGroup>

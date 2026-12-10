@@ -1,56 +1,56 @@
 # Claude Usage Monitor
 
-Windows sistem tepsisinde Claude kullanımını tek bir ikonda gösteren ultra hafif araç: üstte **5 saatlik oturum**, altta **haftalık** kullanım yüzdesi.
+An ultra-lightweight Windows system tray app that shows your Claude usage in a single icon: **5-hour session** usage on top, **weekly** usage below.
 
-![Önizleme](preview.png)
+![Preview](preview.png)
 
-- ~180 KB tek `.exe`, ~10–15 MB RAM.
-- Veri: `~/.claude/.credentials.json` içindeki Claude Code OAuth token'ı (yalnızca okunur) ile `api.anthropic.com` kullanım uç noktası, 5 dakikada bir. Hiçbir veri üçüncü taraf sunuculara gönderilmez.
-- Renk (her satır ayrı): %0–60 sarı, %60–85 turuncu, %85+ kırmızı.
-- Yenilerken ikonda spinner döner. Hata olursa 1 dk, 429 (rate limit) olursa 5 dk sonra tekrar dener.
+- Single ~180 KB `.exe`, ~10–15 MB RAM.
+- Data: reads the Claude Code OAuth token from `~/.claude/.credentials.json` (read-only) and queries the `api.anthropic.com` usage endpoint every 5 minutes. No data is sent to any third-party server.
+- Colors (per line): 0–60% yellow, 60–85% orange, 85%+ red.
+- A spinner shows while refreshing. On errors it retries after 1 minute; on 429 (rate limit) after 5 minutes.
 
-## Kullanım
+## Usage
 
-- **Fareyle üzerine gelince:**
+- **Hover:**
   ```
   5 hour: 17% ~ (1h 8m)
   weekly: 31% ~ (5d 1h)
   update: 11:52
   ```
-- **Sol tık:** hemen yenile (en az 10 sn arayla).
-- **Sağ tık:** plan ve e-posta, Şimdi Yenile, Windows Başlangıcında Çalıştır, Çıkış.
+- **Left-click:** refresh now (at most once every 10 seconds).
+- **Right-click:** plan and email, Refresh Now, Run at Windows Startup, Exit.
 
-İkonun görev çubuğunda sürekli görünmesi için: Ayarlar → Kişiselleştirme → Görev çubuğu → Diğer sistem tepsisi simgeleri → ClaudeUsageMonitor'ü aç.
+To keep the icon always visible on the taskbar: Settings → Personalization → Taskbar → Other system tray icons → turn on ClaudeUsageMonitor.
 
-### Önizleme modları (ağ isteği atmaz)
+### Preview modes (no network requests)
 
 ```powershell
-# İkon örneklerini PNG'ye çizer (isteğe bağlı yazı tipi listesiyle)
+# Render sample icons to a PNG (optionally with a list of fonts)
 ClaudeUsageMonitor.exe --preview preview.png "Segoe UI Semibold" "Consolas"
 
-# Tepside sahte değerlerle çalışır; asıl uygulamayla aynı anda açılabilir
+# Run in the tray with fake values; can run alongside the real app
 ClaudeUsageMonitor.exe --demo 92 40 --font "Consolas"
 ```
 
-## Derleme
+## Build
 
-Gereksinim: .NET 8 SDK (veya üstü).
+Requires the .NET 8 SDK (or newer).
 
-Küçük exe (~180 KB, .NET 8 Desktop Runtime gerekir):
+Small exe (~180 KB, requires the .NET 8 Desktop Runtime):
 
 ```powershell
 dotnet publish -c Release -o publish
 ```
 
-Runtime gerektirmeyen bağımsız exe (~70 MB):
+Self-contained exe with no runtime required (~70 MB):
 
 ```powershell
 dotnet publish -c Release -o publish-standalone -p:SelfContained=true
 ```
 
-## Notlar
+## Notes
 
-- Önce Claude Code ile giriş yapmış olmanız gerekir (`claude login`).
-- Access token süresi dolarsa ikon `!` gösterir; Claude Code'u bir kez açmak token'ı yeniler. Uygulama token'ı kendisi yenilemez (Claude Code'un kimlik dosyasını bozmamak için).
-- Kullanılan uç nokta (`/api/oauth/usage`) Anthropic'in belgelenmemiş, dahili bir uç noktasıdır; habersiz değişebilir.
-- Bu proje resmi bir Anthropic ürünü değildir ve Anthropic ile bağlantılı değildir.
+- You must be signed in with Claude Code first (`claude login`).
+- If the access token expires, the icon shows `!`; opening Claude Code once refreshes the token. The app does not refresh the token itself, to avoid corrupting Claude Code's credentials file.
+- The endpoint used (`/api/oauth/usage`) is an undocumented, internal Anthropic endpoint and may change without notice.
+- This project is not an official Anthropic product and is not affiliated with Anthropic.
