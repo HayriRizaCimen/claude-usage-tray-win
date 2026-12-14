@@ -1,13 +1,13 @@
-# Claude Usage Monitor
+# Claude Usage Tray
 
 An ultra-lightweight Windows system tray app that shows your Claude usage in a single icon: **5-hour session** usage on top, **weekly** usage below.
 
 ![Preview](preview.png)
 
 - Single ~180 KB `.exe`, ~10–15 MB RAM. Download it from [Releases](https://github.com/HayriRizaCimen/claude-usage-tray-win/releases).
-- Data: reads the Claude Code OAuth token from `~/.claude/.credentials.json` (read-only) and queries the `api.anthropic.com` usage endpoint every 5 minutes. No data is sent to any third-party server.
+- Data: reads the Claude Code OAuth token from `~/.claude/.credentials.json` (read-only) and queries the `api.anthropic.com` usage endpoint every 10 minutes by default (configurable: 5 / 10 / 15 min). Pauses automatically while the screen is locked or the PC is idle, and caches the last snapshot locally in `%LocalAppData%\ClaudeUsageTray\cache.json`. No data is sent to any third-party server.
 - Colors (per line): 0–60% yellow, 60–85% orange, 85%+ red.
-- A spinner shows while refreshing. On errors it retries after 1 minute; on 429 (rate limit) after 5 minutes.
+- A spinner shows while refreshing. On errors it retries after 1 minute; on 429 (rate limit) it honors `Retry-After` and backs off exponentially (`5 → 10 → 20 → 30 min` + jitter).
 
 ## Usage
 
@@ -17,19 +17,19 @@ An ultra-lightweight Windows system tray app that shows your Claude usage in a s
   weekly: 31% ~ (5d 1h)
   update: 11:52
   ```
-- **Left-click:** refresh now (at most once every 10 seconds).
-- **Right-click:** plan and email, Refresh Now, Run at Windows Startup, Exit.
+- **Left-click:** refresh now (at most once every 60 seconds, paused during active 429 backoff).
+- **Right-click:** plan, email, live usage summary, Refresh Now (forces an immediate refresh even during backoff), Refresh Interval (5 / 10 / 15 min), Run at Windows Startup, Exit.
 
-To keep the icon always visible on the taskbar: Settings → Personalization → Taskbar → Other system tray icons → turn on ClaudeUsageMonitor.
+To keep the icon always visible on the taskbar: Settings → Personalization → Taskbar → Other system tray icons → turn on Claude Usage Tray.
 
 ### Preview modes (no network requests)
 
 ```powershell
 # Render sample icons to a PNG (optionally with a list of fonts)
-ClaudeUsageMonitor.exe --preview preview.png "Segoe UI Semibold" "Consolas"
+ClaudeUsageTray.exe --preview preview.png "Segoe UI Semibold" "Consolas"
 
 # Run in the tray with fake values; can run alongside the real app
-ClaudeUsageMonitor.exe --demo 92 40 --font "Consolas"
+ClaudeUsageTray.exe --demo 92 40 --font "Consolas"
 ```
 
 ## Build

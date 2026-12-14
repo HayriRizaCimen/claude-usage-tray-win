@@ -1,4 +1,4 @@
-// Claude Usage Monitor — shows Claude usage (5-hour session and weekly) in the Windows system tray.
+// Claude Usage Tray — shows Claude usage (5-hour session and weekly) in the Windows system tray.
 // Data is fetched only from api.anthropic.com using the OAuth token in ~/.claude/.credentials.json.
 // The credentials file is READ-ONLY; the app never writes credentials anywhere.
 
@@ -11,7 +11,7 @@ using System.Runtime.InteropServices;
 using System.Text.Json;
 using Microsoft.Win32;
 
-namespace ClaudeUsageMonitor;
+namespace ClaudeUsageTray;
 
 internal static class Program
 {
@@ -40,8 +40,8 @@ internal static class Program
         string? fontName = fi >= 0 && fi + 1 < args.Length ? args[fi + 1] : null;
         if (fontName is not null) TrayTile.DigitFont = TrayTile.PickFont(fontName, "Segoe UI");
 
-        string mutexName = demo is null ? @"Local\ClaudeUsageMonitor.SingleInstance"
-                                        : @"Local\ClaudeUsageMonitor.Demo." + (fontName ?? "default");
+        string mutexName = demo is null ? @"Local\ClaudeUsageTray.SingleInstance"
+                                        : @"Local\ClaudeUsageTray.Demo." + (fontName ?? "default");
         using var mutex = new Mutex(true, mutexName, out bool isNew);
         if (!isNew) return; // already running
 
@@ -58,71 +58,107 @@ internal sealed record UsageSnapshot(
 
 internal sealed class TrayContext : ApplicationContext
 {
-    private const string AppName = "ClaudeUsageMonitor";
+    private const string AppName = "ClaudeUsageTray";
     private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
-    private static readonly TimeSpan PollInterval = TimeSpan.FromMinutes(5);
+    private static readonly int[] PollMinuteOptions = [5, 10, 15];
     private static readonly TimeSpan RetryInterval = TimeSpan.FromMinutes(1);
-    private static readonly TimeSpan ManualCooldown = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan ManualCooldown = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan IdleThreshold = TimeSpan.FromMinutes(10);
     private static readonly TimeSpan MinSpinnerTime = TimeSpan.FromMilliseconds(700);
 
     // Colors: dark tile; digits yellow normally, orange on warning, red when critical.
     internal static readonly Color TileBg = Color.FromArgb(30, 30, 30);
     internal static readonly Color DigitNormal = Color.FromArgb(255, 232, 60);   // bright yellow
     private static readonly Color DigitWarning = Color.FromArgb(255, 170, 70);   // bright orange
-    private static readonly Color DigitCritical = Color.FromArgb(255, 105, 105); // bright red
+    internal static readonly Color DigitCritical = Color.FromArgb(255, 105, 105); // bright red
+    internal static readonly Color CriticalBg = Color.FromArgb(215, 45, 45);     // red band, white digits
+    internal static readonly Color LightBg = Color.FromArgb(245, 245, 245);
+    internal static readonly Color LightFg = Color.FromArgb(15, 15, 15);
     private static readonly Color DigitIdle = Color.FromArgb(150, 150, 150);
 
     private readonly TrayTile _tile;
-    private readonly ToolStripMenuItem _startupItem;
+    private readonly HoverCardForm _hoverCard = new();
+    private readonly TrayMenuForm _menuForm;
+    private readonly System.Windows.Forms.Timer _hoverTimer;
     private readonly System.Windows.Forms.Timer _pollTimer;
     private readonly System.Windows.Forms.Timer _tooltipTimer;
     private readonly System.Windows.Forms.Timer _spinTimer;
     private readonly UsageClient _client = new();
 
+    private int _pollMinutes = 10;
+    private string _iconStyle = "dark"; // "dark" (default) = dark tile, colored digits; "light" = white tile, black digits; "custom" = user RGB
+    private Color _customBg = Color.FromArgb(30, 30, 30);
+    private Color _customFg = Color.FromArgb(255, 232, 60);
     private UsageSnapshot? _last;
     private string? _error;
     private DateTimeOffset? _lastUpdated;
     private DateTimeOffset _lastAttempt = DateTimeOffset.MinValue;
+    private DateTimeOffset _rateLimitedUntil = DateTimeOffset.MinValue;
+    private int _rateLimitStreak;
+    private bool _sessionLocked;
+    private bool _deferredRefresh;
     private bool _busy;
     private float _spinAngle;
+    private Point _hoverAnchor;
+    private long _hoverFirstTick;
+    private long _hoverLastTick;
     private readonly UsageSnapshot? _demo;
+
+    private TimeSpan PollInterval => TimeSpan.FromMinutes(_pollMinutes);
 
     public TrayContext(UsageSnapshot? demo = null)
     {
         _demo = demo;
-        _startupItem = new ToolStripMenuItem("Run at Windows Startup", null, (_, _) => ToggleStartup())
+
+        // Restore cached usage, poll interval, and any active 429 cooldown so restarts don't trigger 429s.
+        if (_demo is null && LocalCache.Load() is { } cached)
         {
-            Checked = IsStartupEnabled()
-        };
+            if (Array.IndexOf(PollMinuteOptions, cached.PollMinutes) >= 0) _pollMinutes = cached.PollMinutes;
+            if (cached.IconTheme is "light" or "dark" or "custom") _iconStyle = cached.IconTheme;
+            if (cached.CustomBg is int cb) _customBg = Color.FromArgb(255, Color.FromArgb(cb));
+            if (cached.CustomFg is int cf) _customFg = Color.FromArgb(255, Color.FromArgb(cf));
+            if (cached.Snapshot is not null)
+            {
+                _last = cached.Snapshot;
+                _lastUpdated = cached.LastUpdated;
+            }
+            if (cached.RateLimitedUntil > DateTimeOffset.UtcNow)
+            {
+                _rateLimitedUntil = cached.RateLimitedUntil;
+                _rateLimitStreak = Math.Max(1, cached.RateLimitStreak);
+                _error = "Rate limited (429)";
+            }
+        }
 
-        // Account info at the top of the menu: plan (bold) and email. Refreshed from local files each time the menu opens.
-        var planLabel = new ToolStripLabel { Font = new Font(SystemFonts.MenuFont ?? Control.DefaultFont, FontStyle.Bold) };
-        var emailLabel = new ToolStripLabel { ForeColor = SystemColors.GrayText };
+        _menuForm = new TrayMenuForm(
+            onRefreshNow: () => _ = RefreshAsync(manual: true, force: true),
+            onSelectInterval: SetPollMinutes,
+            onSelectIconStyle: SetIconStyle,
+            onPickColor: PickCustomColor,
+            onToggleStartup: ToggleStartup,
+            onExit: ExitThread);
 
-        var menu = new ContextMenuStrip();
-        menu.Items.Add(planLabel);
-        menu.Items.Add(emailLabel);
-        menu.Items.Add(new ToolStripSeparator());
-        menu.Opening += (_, _) =>
-        {
-            var info = AccountInfo.Read();
-            planLabel.Text = (info.Plan ?? "Claude") + (_demo is null ? "" : " (demo)");
-            emailLabel.Text = info.Email ?? "(email not found)";
-        };
-        menu.Items.Add(new ToolStripMenuItem("Refresh Now", null, async (_, _) => await RefreshAsync(manual: true)));
-        menu.Items.Add(_startupItem);
-        menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add(new ToolStripMenuItem("Exit", null, (_, _) => ExitThread()));
+        _hoverTimer = new System.Windows.Forms.Timer { Interval = 100 };
+        _hoverTimer.Tick += OnHoverTimerTick;
 
-        _tile = new TrayTile(menu, OnTileClick);
+        _tile = new TrayTile(OnTileClick, OnTileMouseMove);
 
         _pollTimer = new System.Windows.Forms.Timer { Interval = (int)PollInterval.TotalMilliseconds };
         _pollTimer.Tick += async (_, _) => await RefreshAsync(manual: false);
-        _pollTimer.Start();
 
-        // Updates only the tooltip text every minute so the remaining time stays current (no network request).
+        // Updates tooltip text every minute and resumes any refresh deferred while the PC was idle.
         _tooltipTimer = new System.Windows.Forms.Timer { Interval = 60_000 };
-        _tooltipTimer.Tick += (_, _) => UpdateTooltip();
+        _tooltipTimer.Tick += async (_, _) =>
+        {
+            UpdateTooltip();
+            if (_deferredRefresh && !_sessionLocked && !_busy &&
+                NativeMethods.GetIdleTime() < TimeSpan.FromMinutes(2) &&
+                DateTimeOffset.UtcNow >= _rateLimitedUntil)
+            {
+                _deferredRefresh = false;
+                await RefreshAsync(manual: false);
+            }
+        };
         _tooltipTimer.Start();
 
         // The spinner runs only while a refresh is in progress.
@@ -130,37 +166,184 @@ internal sealed class TrayContext : ApplicationContext
         _spinTimer.Tick += (_, _) =>
         {
             _spinAngle = (_spinAngle + 30f) % 360f;
-            _tile.DrawSpinner(TileBg, DigitNormal, _spinAngle);
+            var (sbg, sfg) = _iconStyle switch
+            {
+                "light" => (LightBg, LightFg),
+                "custom" => (_customBg, _customFg),
+                _ => (TileBg, DigitNormal),
+            };
+            _tile.DrawSpinner(sbg, sfg, _spinAngle);
         };
 
         SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
         SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
+        SystemEvents.SessionSwitch += OnSessionSwitch;
 
-        _ = RefreshAsync(manual: false);
+        Render();
+
+        if (_demo is not null)
+        {
+            _pollTimer.Start();
+            _ = RefreshAsync(manual: false);
+        }
+        else if (DateTimeOffset.UtcNow < _rateLimitedUntil)
+        {
+            SchedulePoll(_rateLimitedUntil - DateTimeOffset.UtcNow);
+        }
+        else if (_last is not null && _lastUpdated is { } updated && DateTimeOffset.UtcNow - updated < PollInterval)
+        {
+            var remaining = PollInterval - (DateTimeOffset.UtcNow - updated);
+            SchedulePoll(remaining < TimeSpan.FromSeconds(15) ? TimeSpan.FromSeconds(15) : remaining);
+        }
+        else
+        {
+            _pollTimer.Start();
+            _ = RefreshAsync(manual: false);
+        }
     }
 
     private void OnUserPreferenceChanged(object? sender, UserPreferenceChangedEventArgs e) { if (!_busy) Render(); }
     private void OnDisplaySettingsChanged(object? sender, EventArgs e) { if (!_busy) Render(); }
 
-    private async void OnTileClick(object? sender, MouseEventArgs e)
+    private async void OnSessionSwitch(object? sender, SessionSwitchEventArgs e)
     {
-        if (e.Button == MouseButtons.Left) await RefreshAsync(manual: true);
+        if (e.Reason == SessionSwitchReason.SessionLock)
+        {
+            _sessionLocked = true;
+        }
+        else if (e.Reason == SessionSwitchReason.SessionUnlock)
+        {
+            _sessionLocked = false;
+            bool stale = _lastUpdated is null || DateTimeOffset.UtcNow - _lastUpdated.Value >= PollInterval;
+            if ((_deferredRefresh || stale) && DateTimeOffset.UtcNow >= _rateLimitedUntil)
+            {
+                _deferredRefresh = false;
+                await RefreshAsync(manual: false);
+            }
+        }
     }
 
-    private async Task RefreshAsync(bool manual)
+    private void SetIconStyle(string style)
+    {
+        if (style is not ("light" or "dark" or "custom") || style == _iconStyle) return;
+        _iconStyle = style;
+        SaveCache();
+        if (!_busy) Render();
+        RefreshOpenPopups();
+    }
+
+    private void PickCustomColor(string which)
+    {
+        using var dlg = new ColorDialog { FullOpen = true, AnyColor = true, Color = which == "bg" ? _customBg : _customFg };
+        if (dlg.ShowDialog() != DialogResult.OK) return;
+        if (which == "bg") _customBg = dlg.Color; else _customFg = dlg.Color;
+        _iconStyle = "custom";
+        SaveCache();
+        if (!_busy) Render();
+        RefreshOpenPopups();
+    }
+
+    private void SetPollMinutes(int minutes)
+    {
+        _pollMinutes = minutes;
+        if (DateTimeOffset.UtcNow >= _rateLimitedUntil)
+            SchedulePoll(PollInterval);
+        SaveCache();
+        RefreshOpenPopups();
+    }
+
+    private void OnTileMouseMove(object? sender, MouseEventArgs e)
+    {
+        if (_menuForm.Visible || Control.MouseButtons != MouseButtons.None) return;
+        long now = Environment.TickCount64;
+        if (!_hoverTimer.Enabled && !_hoverCard.Visible)
+        {
+            _hoverAnchor = Cursor.Position;
+            _hoverFirstTick = now;
+            _hoverLastTick = now;
+            _hoverTimer.Start();
+        }
+        else
+        {
+            _hoverLastTick = now;
+        }
+    }
+
+    private void OnHoverTimerTick(object? sender, EventArgs e)
+    {
+        if (_menuForm.Visible || Control.MouseButtons != MouseButtons.None)
+        {
+            HideHoverCard();
+            return;
+        }
+
+        var pos = Cursor.Position;
+        int dx = pos.X - _hoverAnchor.X;
+        int dy = pos.Y - _hoverAnchor.Y;
+        int distSq = dx * dx + dy * dy;
+
+        if (_hoverCard.Visible)
+        {
+            if (distSq > 28 * 28 && !_hoverCard.Bounds.Contains(pos))
+                HideHoverCard();
+        }
+        else
+        {
+            long now = Environment.TickCount64;
+            if (now - _hoverLastTick > 350 || distSq > 24 * 24)
+            {
+                _hoverTimer.Stop();
+            }
+            else if (now - _hoverFirstTick >= 180)
+            {
+                _hoverCard.ShowAt(_hoverAnchor, BuildUiSnapshot());
+            }
+        }
+    }
+
+    private void HideHoverCard()
+    {
+        _hoverTimer.Stop();
+        if (_hoverCard.Visible) _hoverCard.Hide();
+    }
+
+    private async void OnTileClick(object? sender, MouseEventArgs e)
+    {
+        HideHoverCard();
+        if (e.Button == MouseButtons.Left)
+        {
+            await RefreshAsync(manual: true);
+        }
+        else if (e.Button == MouseButtons.Right)
+        {
+            _menuForm.ShowAt(Cursor.Position, BuildUiSnapshot());
+        }
+    }
+
+    private async Task RefreshAsync(bool manual, bool force = false)
     {
         if (_busy) return;
-        if (manual && DateTimeOffset.Now - _lastAttempt < ManualCooldown) return; // avoid 429
+        var now = DateTimeOffset.UtcNow;
+
+        if (_demo is null && !force)
+        {
+            if (now < _rateLimitedUntil)
+            {
+                UpdateTooltip();
+                return;
+            }
+            if (manual && now - _lastAttempt < ManualCooldown) return;
+            if (!manual && (_sessionLocked || NativeMethods.GetIdleTime() >= IdleThreshold))
+            {
+                _deferredRefresh = true;
+                return;
+            }
+        }
 
         _busy = true;
-        _lastAttempt = DateTimeOffset.Now;
-        if (manual)
-        {
-            // Restart the automatic timer after a manual refresh.
-            _pollTimer.Stop();
-            _pollTimer.Start();
-        }
-        _tile.Text = "Updating…";
+        _deferredRefresh = false;
+        _lastAttempt = now;
+        RefreshOpenPopups();
         _spinTimer.Start();
 
         try
@@ -171,13 +354,31 @@ internal sealed class TrayContext : ApplicationContext
             _last = await fetch;
             _error = null;
             _lastUpdated = DateTimeOffset.Now;
-            SetPollInterval(PollInterval);
+            _rateLimitStreak = 0;
+            _rateLimitedUntil = DateTimeOffset.MinValue;
+            SchedulePoll(AddJitter(PollInterval));
+            SaveCache();
         }
         catch (Exception ex)
         {
             _error = ex is UsageException ue ? ue.Message : "Connection error";
-            // 429: use the normal 5 min interval to avoid hammering the server; other errors (no network etc.) retry in 1 min.
-            SetPollInterval(ex is UsageException { RateLimited: true } ? PollInterval : RetryInterval);
+            if (ex is UsageException { RateLimited: true } rle)
+            {
+                _rateLimitStreak++;
+                // Exponential backoff: 5m -> 10m -> 20m -> 30m, honoring server Retry-After if longer.
+                int expMins = Math.Min(30, 5 * (1 << Math.Min(_rateLimitStreak - 1, 3)));
+                var delay = TimeSpan.FromMinutes(expMins);
+                if (rle.RetryAfter is { } ra && ra > delay)
+                    delay = ra > TimeSpan.FromMinutes(60) ? TimeSpan.FromMinutes(60) : ra;
+                delay = AddJitter(delay);
+                _rateLimitedUntil = DateTimeOffset.UtcNow + delay;
+                SchedulePoll(delay);
+                SaveCache();
+            }
+            else
+            {
+                SchedulePoll(RetryInterval);
+            }
         }
         finally
         {
@@ -188,28 +389,59 @@ internal sealed class TrayContext : ApplicationContext
         }
     }
 
-    private void SetPollInterval(TimeSpan interval)
+    private static TimeSpan AddJitter(TimeSpan baseDelay) =>
+        baseDelay + TimeSpan.FromSeconds(Random.Shared.Next(10, 40));
+
+    private void SchedulePoll(TimeSpan interval)
     {
-        int ms = (int)interval.TotalMilliseconds;
-        if (_pollTimer.Interval == ms) return;
+        int ms = (int)Math.Clamp(interval.TotalMilliseconds, 10_000, int.MaxValue);
         _pollTimer.Stop();
         _pollTimer.Interval = ms;
         _pollTimer.Start();
+    }
+
+    private void SaveCache()
+    {
+        if (_demo is not null) return;
+        LocalCache.Save(new CachedState(_last, _lastUpdated, _rateLimitedUntil, _rateLimitStreak, _pollMinutes, _iconStyle, _customBg.ToArgb(), _customFg.ToArgb()));
     }
 
     private void Render()
     {
         if (_last is null)
         {
-            _tile.DrawLines(TileBg, (_error != null ? "!" : "–", _error != null ? DigitCritical : DigitIdle));
+            var only = (_error != null ? "!" : "–", _error != null ? DigitCritical : DigitIdle);
+            if (_iconStyle == "light") only = (only.Item1, LightFg);
+            else if (_iconStyle == "custom") only = (only.Item1, _customFg);
+            _tile.DrawLines(CurrentBg(), only);
         }
         else
         {
             // Top line: 5-hour, bottom line: weekly — each with its own threshold color.
-            _tile.DrawLines(TileBg, Line(_last.SessionPercent), Line(_last.WeeklyPercent));
+            var top = Line(_last.SessionPercent);
+            var bottom = Line(_last.WeeklyPercent);
+            if (_error != null)
+            {
+                // Last fetch failed: keep the old numbers but gray them out so stale data is obvious.
+                top = (top.Item1, DigitIdle);
+                bottom = (bottom.Item1, DigitIdle);
+            }
+            else if (_iconStyle == "light")
+            {
+                top = (top.Item1, LightFg);
+                bottom = (bottom.Item1, LightFg);
+            }
+            else if (_iconStyle == "custom")
+            {
+                top = (top.Item1, _customFg);
+                bottom = (bottom.Item1, _customFg);
+            }
+            _tile.DrawLines(CurrentBg(), top, bottom);
         }
         UpdateTooltip();
     }
+
+    private Color CurrentBg() => _iconStyle switch { "light" => LightBg, "custom" => _customBg, _ => TileBg };
 
     internal static (string, Color) Line(double? pct)
     {
@@ -219,21 +451,29 @@ internal sealed class TrayContext : ApplicationContext
         return (text, fg);
     }
 
-    private void UpdateTooltip()
+    private UiSnapshot BuildUiSnapshot()
     {
-        if (_busy) return; // keep "Updating…" while refreshing
-        string text;
-        if (_last is null) text = _error ?? "Loading…";
-        else
-        {
-            text =
-                $"5 hour: {Pct(_last.SessionPercent)} ~ ({Remaining(_last.SessionResetsAt)})\n" +
-                $"weekly: {Pct(_last.WeeklyPercent)} ~ ({Remaining(_last.WeeklyResetsAt)})\n" +
-                (_error is not null ? $"⚠ {_error}" : $"update: {_lastUpdated:HH:mm}");
-        }
-        if (_demo is not null) text = $"[{TrayTile.DigitFont.Name}]\n" + text;
-        _tile.Text = text.Length > 127 ? text[..127] : text; // NotifyIcon.Text limit
+        var info = AccountInfo.Read();
+        string plan = (info.Plan ?? "Claude") + (_demo is null ? "" : " (demo)");
+        string email = info.Email ?? "(email not found)";
+
+        string? status = _busy ? "Updating…" : _error;
+        bool isWarning = !_busy && _error is not null;
+        if (isWarning && DateTimeOffset.UtcNow < _rateLimitedUntil)
+            status = $"Rate limited (~{Remaining(_rateLimitedUntil)})";
+
+        return new UiSnapshot(plan, email, _last, status, isWarning, _lastUpdated, _pollMinutes, IsStartupEnabled(), _iconStyle, _customBg, _customFg);
     }
+
+    private void RefreshOpenPopups()
+    {
+        if (!_hoverCard.Visible && !_menuForm.Visible) return;
+        var snap = BuildUiSnapshot();
+        if (_hoverCard.Visible) _hoverCard.RefreshData(snap);
+        if (_menuForm.Visible) _menuForm.RefreshData(snap);
+    }
+
+    private void UpdateTooltip() => RefreshOpenPopups();
 
     private static string Pct(double? p) => p is double v ? $"{Math.Round(v):0}%" : "—";
 
@@ -267,13 +507,17 @@ internal sealed class TrayContext : ApplicationContext
             string exe = Environment.ProcessPath ?? Application.ExecutablePath;
             key.SetValue(AppName, $"\"{exe}\"");
         }
-        _startupItem.Checked = IsStartupEnabled();
+        RefreshOpenPopups();
     }
 
     protected override void ExitThreadCore()
     {
         SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
         SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
+        SystemEvents.SessionSwitch -= OnSessionSwitch;
+        _hoverTimer.Dispose();
+        _hoverCard.Dispose();
+        _menuForm.Dispose();
         _pollTimer.Dispose();
         _tooltipTimer.Dispose();
         _spinTimer.Dispose();
@@ -292,10 +536,11 @@ internal sealed class TrayTile : IDisposable
     private readonly NotifyIcon _icon;
     private IntPtr _handle = IntPtr.Zero;
 
-    public TrayTile(ContextMenuStrip menu, MouseEventHandler onClick)
+    public TrayTile(MouseEventHandler onClick, MouseEventHandler onMove)
     {
-        _icon = new NotifyIcon { ContextMenuStrip = menu, Text = "Loading…", Visible = true };
+        _icon = new NotifyIcon { Text = "", Visible = true };
         _icon.MouseClick += onClick;
+        _icon.MouseMove += onMove;
     }
 
     public string Text { set => _icon.Text = value; }
@@ -354,7 +599,20 @@ internal sealed class TrayTile : IDisposable
                         m.Scale(scale, scale);
                         m.Translate(-(b.X + b.Width / 2f), -(b.Y + b.Height / 2f));
                         paths[i].Transform(m);
-                        using var brush = new SolidBrush(lines[i].Color);
+                        Color fg = lines[i].Color;
+                        if (fg == TrayContext.DigitCritical)
+                        {
+                            // Critical: red band behind this line, white digits (matches the popup's red accent).
+                            float top = size.Height * i / (float)n;
+                            float h = size.Height / (float)n;
+                            using var tile = RoundedRect(new RectangleF(0, 0, size.Width, size.Height), size.Width / 5f);
+                            using var bandBrush = new SolidBrush(TrayContext.CriticalBg);
+                            g.SetClip(tile);
+                            g.FillRectangle(bandBrush, 0f, top, size.Width, h);
+                            g.ResetClip();
+                            fg = Color.White;
+                        }
+                        using var brush = new SolidBrush(fg);
                         g.FillPath(brush, paths[i]);
                     }
                 }
@@ -436,7 +694,7 @@ internal sealed class TrayTile : IDisposable
 internal static class Preview
 {
     /// <summary>
-    /// Usage: ClaudeUsageMonitor.exe --preview out.png ["Font 1" "Font 2" ...]
+    /// Usage: ClaudeUsageTray.exe --preview out.png ["Font 1" "Font 2" ...]
     /// One row per font; columns are sample values and the spinner, on a taskbar-blue background.
     /// Each icon is drawn at the real 16 px size and scaled up pixel by pixel; the actual size is shown on the right.
     /// </summary>
@@ -450,7 +708,7 @@ internal static class Preview
         const int zoom = 6, cell = 16 * zoom, gapPx = 18, labelW = 260, rowH = cell + 28;
         Color taskbar = Color.FromArgb(18, 32, 200);
 
-        int cols = samples.Length + 1; // + spinner
+        int cols = samples.Length + 3; // + spinner + 2 red-style samples
         int width = labelW + cols * (cell + gapPx) + 40 + cols * 22;
         int height = 20 + fonts.Length * rowH + 10;
 
@@ -476,6 +734,9 @@ internal static class Preview
                 bitmaps.Add(TrayTile.RenderLines(iconSize, TrayContext.TileBg, family,
                     [TrayContext.Line(s), TrayContext.Line(w)]));
             bitmaps.Add(TrayTile.RenderSpinner(iconSize, TrayContext.TileBg, TrayContext.DigitNormal, 300f));
+            // Light style: black digits on a white tile.
+            bitmaps.Add(TrayTile.RenderLines(iconSize, TrayContext.LightBg, family, [("17", TrayContext.LightFg), ("31", TrayContext.LightFg)]));
+            bitmaps.Add(TrayTile.RenderLines(iconSize, TrayContext.LightBg, family, [("50", TrayContext.LightFg), ("83", TrayContext.LightFg)]));
 
             foreach (var bmp in bitmaps)
             {
@@ -500,9 +761,10 @@ internal static class Preview
 
 // --- Anthropic usage endpoint client ----------------------------------------------------------
 
-internal sealed class UsageException(string message, bool rateLimited = false) : Exception(message)
+internal sealed class UsageException(string message, bool rateLimited = false, TimeSpan? retryAfter = null) : Exception(message)
 {
     public bool RateLimited { get; } = rateLimited;
+    public TimeSpan? RetryAfter { get; } = retryAfter;
 }
 
 internal sealed class UsageClient : IDisposable
@@ -530,13 +792,25 @@ internal sealed class UsageClient : IDisposable
         req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
         req.Headers.Add("anthropic-beta", "oauth-2025-04-20");
         req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-        req.Headers.UserAgent.ParseAdd("ClaudeUsageMonitor/1.0");
+        req.Headers.UserAgent.ParseAdd("ClaudeUsageTray/1.0");
 
         using var res = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead);
         if (res.StatusCode == HttpStatusCode.Unauthorized)
             throw new UsageException("Token expired - open Claude Code");
         if (res.StatusCode == HttpStatusCode.TooManyRequests)
-            throw new UsageException("Rate limited (429)", rateLimited: true);
+        {
+            TimeSpan? retryAfter = null;
+            if (res.Headers.RetryAfter is { } ra)
+            {
+                if (ra.Delta is { } d && d > TimeSpan.Zero) retryAfter = d;
+                else if (ra.Date is { } dt)
+                {
+                    var diff = dt - DateTimeOffset.UtcNow;
+                    if (diff > TimeSpan.Zero) retryAfter = diff;
+                }
+            }
+            throw new UsageException("Rate limited (429)", rateLimited: true, retryAfter: retryAfter);
+        }
         if (!res.IsSuccessStatusCode)
             throw new UsageException($"API error: {(int)res.StatusCode}");
 
@@ -648,10 +922,74 @@ internal static class AccountInfo
     }
 }
 
+// --- Local state cache (prevents redundant startup calls and preserves 429 backoff) -----------
+
+internal sealed record CachedState(
+    UsageSnapshot? Snapshot,
+    DateTimeOffset? LastUpdated,
+    DateTimeOffset RateLimitedUntil,
+    int RateLimitStreak,
+    int PollMinutes,
+    string? IconTheme = null,
+    int? CustomBg = null,
+    int? CustomFg = null);
+
+internal static class LocalCache
+{
+    private static readonly string CachePath = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "ClaudeUsageTray", "cache.json");
+
+    public static CachedState? Load()
+    {
+        try
+        {
+            if (!File.Exists(CachePath)) return null;
+            using var fs = File.OpenRead(CachePath);
+            return JsonSerializer.Deserialize<CachedState>(fs);
+        }
+        catch { return null; }
+    }
+
+    public static void Save(CachedState state)
+    {
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(CachePath)!);
+            string tmp = CachePath + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(state));
+            File.Move(tmp, CachePath, overwrite: true);
+        }
+        catch { /* ignore read-only / locked disk */ }
+    }
+}
+
 // --- Helpers ---------------------------------------------------------------------------------
 
 internal static class NativeMethods
 {
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LASTINPUTINFO
+    {
+        public uint cbSize;
+        public uint dwTime;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
+
+    public static TimeSpan GetIdleTime()
+    {
+        var lii = new LASTINPUTINFO { cbSize = (uint)Marshal.SizeOf<LASTINPUTINFO>() };
+        if (!GetLastInputInfo(ref lii)) return TimeSpan.Zero;
+        uint elapsedMs = unchecked((uint)Environment.TickCount - lii.dwTime);
+        return TimeSpan.FromMilliseconds(elapsedMs);
+    }
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool SetForegroundWindow(IntPtr hWnd);
+
     [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool DestroyIcon(IntPtr hIcon);

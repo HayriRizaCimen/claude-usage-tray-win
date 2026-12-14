@@ -6,8 +6,11 @@
     <UseWindowsForms>true</UseWindowsForms>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
-    <AssemblyName>ClaudeUsageMonitor</AssemblyName>
-    <RootNamespace>ClaudeUsageMonitor</RootNamespace>
+    <AssemblyName>ClaudeUsageTray</AssemblyName>
+    <RootNamespace>ClaudeUsageTray</RootNamespace>
+    <AssemblyTitle>Claude Usage Tray</AssemblyTitle>
+    <Product>Claude Usage Tray</Product>
+    <ApplicationIcon>app.ico</ApplicationIcon>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <Version>1.0.0</Version>
 
