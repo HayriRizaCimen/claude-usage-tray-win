@@ -373,7 +373,8 @@ internal sealed class TrayMenuForm : Form
     private string? _hoverId;
 
     private readonly Dictionary<string, Rectangle> _hitRects = new();
-    private static readonly int[] Intervals = [5, 10, 15];
+    private Rectangle _intervalRow;   // mouse wheel over this row adjusts the interval by 1 minute
+    private int _wheelAccum;
 
     public TrayMenuForm(Action onRefreshNow, Action<int> onSelectInterval, Action<string> onSelectIconStyle, Action<string> onPickColor, Action onToggleStartup, Action onExit)
     {
@@ -466,6 +467,22 @@ internal sealed class TrayMenuForm : Form
         }
     }
 
+    protected override void OnMouseWheel(MouseEventArgs e)
+    {
+        base.OnMouseWheel(e);
+        if (_data is null || !_intervalRow.Contains(e.Location)) return;
+        if (e is HandledMouseEventArgs h) h.Handled = true;
+
+        // Accumulate so precision touchpads (small deltas) step once per full notch.
+        _wheelAccum += e.Delta;
+        int steps = _wheelAccum / 120;
+        if (steps == 0) return;
+        _wheelAccum -= steps * 120;
+
+        int next = Math.Clamp(_data.PollMinutes + steps, TrayContext.MinPollMinutes, TrayContext.MaxPollMinutes);
+        if (next != _data.PollMinutes) _onSelectInterval(next);
+    }
+
     protected override void OnMouseLeave(EventArgs e)
     {
         base.OnMouseLeave(e);
@@ -497,14 +514,11 @@ internal sealed class TrayMenuForm : Form
                 Hide();
                 _onExit();
                 break;
-            case "int_5":
-                _onSelectInterval(5);
+            case "int_up":
+                if (_data!.PollMinutes < TrayContext.MaxPollMinutes) _onSelectInterval(_data.PollMinutes + 1);
                 break;
-            case "int_10":
-                _onSelectInterval(10);
-                break;
-            case "int_15":
-                _onSelectInterval(15);
+            case "int_down":
+                if (_data!.PollMinutes > TrayContext.MinPollMinutes) _onSelectInterval(_data.PollMinutes - 1);
                 break;
             case "style_light":
                 _onSelectIconStyle("light");
@@ -524,6 +538,28 @@ internal sealed class TrayMenuForm : Form
                 _onPickColor("fg");
                 break;
         }
+    }
+
+    /// <summary>Renders the menu off-screen with the given data (used by --preview-menu).</summary>
+    public Bitmap RenderPreview(UiSnapshot data)
+    {
+        _data = data;
+        UpdateSize();
+        var bmp = new Bitmap(Width, Height);
+        using var g = Graphics.FromImage(bmp);
+        OnPaint(new PaintEventArgs(g, new Rectangle(Point.Empty, Size)));
+        return bmp;
+    }
+
+    private static void DrawArrow(Graphics g, Rectangle r, bool up, float s, Color color)
+    {
+        float cx = r.X + r.Width / 2f, cy = r.Y + r.Height / 2f;
+        float hw = 3.5f * s, hh = 2.2f * s;
+        PointF[] tri = up
+            ? [new(cx - hw, cy + hh), new(cx + hw, cy + hh), new(cx, cy - hh)]
+            : [new(cx - hw, cy - hh), new(cx + hw, cy - hh), new(cx, cy + hh)];
+        using var b = new SolidBrush(color);
+        g.FillPolygon(b, tri);
     }
 
     private string? HitTest(Point pt)
@@ -592,42 +628,46 @@ internal sealed class TrayMenuForm : Form
 
         y += cardH + (int)Math.Round(10 * s);
 
-        // 3. Interval Segmented Pills (5m | 10m | 15m)
+        // 3. Interval stepper: [ 10 min | ▲▼ ] — arrows or mouse wheel change it by 1 minute.
         int rowH = (int)Math.Round(32 * s);
+        _intervalRow = new Rectangle(pad, y, Width - 2 * pad, rowH);
         TextRenderer.DrawText(g, "Interval", actionFont,
-            new Rectangle(pad + (int)Math.Round(6 * s), y, (int)Math.Round(80 * s), rowH),
+            new Rectangle(pad + (int)Math.Round(6 * s), y, (int)Math.Round(90 * s), rowH),
             PopupTheme.TextSecondary, PopupTheme.Bg, PopupTheme.BaseFlags | TextFormatFlags.VerticalCenter);
 
-        int pillW = (int)Math.Round(38 * s);
         int pillH = (int)Math.Round(24 * s);
         int pillGap = (int)Math.Round(4 * s);
-        int totalPillsW = pillW * 3 + pillGap * 2;
-        int px = Width - pad - totalPillsW;
-        int py = y + (rowH - pillH) / 2;
+        int boxW = (int)Math.Round(96 * s);
+        int arrowW = (int)Math.Round(22 * s);
+        var box = new Rectangle(Width - pad - boxW, y + (rowH - pillH) / 2, boxW, pillH);
+        var upRect = new Rectangle(box.Right - arrowW, box.Y, arrowW, box.Height / 2);
+        var downRect = new Rectangle(box.Right - arrowW, box.Y + box.Height / 2, arrowW, box.Height - box.Height / 2);
+        _hitRects["int_up"] = upRect;
+        _hitRects["int_down"] = downRect;
 
-        foreach (int mins in Intervals)
+        using (var bBox = new SolidBrush(PopupTheme.CardBg))
+            PopupTheme.FillRoundedRect(g, bBox, box, 5f * s);
+        g.SetClip(box);
+        foreach (var (id, r) in new[] { ("int_up", upRect), ("int_down", downRect) })
+            if (_hoverId == id)
+                using (var bHov = new SolidBrush(PopupTheme.HoverBg)) g.FillRectangle(bHov, r);
+        g.ResetClip();
+        using (var pBox = new Pen(PopupTheme.PillActiveBorder, 1f))
         {
-            string id = $"int_{mins}";
-            var pr = new Rectangle(px, py, pillW, pillH);
-            _hitRects[id] = pr;
-
-            bool active = _data.PollMinutes == mins;
-            bool hovered = _hoverId == id;
-
-            Color bg = active ? PopupTheme.PillActiveBg : hovered ? PopupTheme.HoverBg : PopupTheme.CardBg;
-            Color fg = active ? PopupTheme.AccentNormal : PopupTheme.TextSecondary;
-            using (var bBg = new SolidBrush(bg))
-                PopupTheme.FillRoundedRect(g, bBg, pr, 5f * s);
-            if (active)
-            {
-                using var pBorder = new Pen(PopupTheme.PillActiveBorder, 1f);
-                PopupTheme.DrawRoundedRect(g, pBorder, new RectangleF(pr.X + 0.5f, pr.Y + 0.5f, pr.Width - 1f, pr.Height - 1f), 5f * s);
-            }
-            TextRenderer.DrawText(g, $"{mins}m", pillFont, pr, fg, bg,
-                PopupTheme.BaseFlags | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
-
-            px += pillW + pillGap;
+            PopupTheme.DrawRoundedRect(g, pBox, new RectangleF(box.X + 0.5f, box.Y + 0.5f, box.Width - 1f, box.Height - 1f), 5f * s);
+            g.DrawLine(pBox, upRect.X, box.Y + 1, upRect.X, box.Bottom - 2);
         }
+        using (var pMid = new Pen(PopupTheme.Divider, 1f))
+            g.DrawLine(pMid, upRect.X + 1, downRect.Y, box.Right - 2, downRect.Y);
+
+        var valueRect = new Rectangle(box.X, box.Y, box.Width - arrowW, box.Height);
+        TextRenderer.DrawText(g, $"{_data.PollMinutes} min", pillFont, valueRect, PopupTheme.AccentNormal, PopupTheme.CardBg,
+            PopupTheme.BaseFlags | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+
+        bool canUp = _data.PollMinutes < TrayContext.MaxPollMinutes;
+        bool canDown = _data.PollMinutes > TrayContext.MinPollMinutes;
+        DrawArrow(g, upRect, up: true, s, !canUp ? PopupTheme.TextMuted : _hoverId == "int_up" ? PopupTheme.TextPrimary : PopupTheme.TextSecondary);
+        DrawArrow(g, downRect, up: false, s, !canDown ? PopupTheme.TextMuted : _hoverId == "int_down" ? PopupTheme.TextPrimary : PopupTheme.TextSecondary);
 
         y += rowH + (int)Math.Round(6 * s);
 

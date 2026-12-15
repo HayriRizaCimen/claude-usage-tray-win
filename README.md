@@ -5,7 +5,7 @@ An ultra-lightweight Windows system tray app that shows your Claude usage in a s
 ![Preview](preview.png)
 
 - Single ~0.5 MB `.exe`, ~10–15 MB RAM. Download it from [Releases](https://github.com/HayriRizaCimen/claude-usage-tray-win/releases).
-- Data: reads the Claude Code OAuth token from `~/.claude/.credentials.json` (read-only) and queries the `api.anthropic.com` usage endpoint every 10 minutes by default (configurable: 5 / 10 / 15 min). Pauses automatically while the screen is locked or the PC is idle, and caches the last snapshot locally in `%LocalAppData%\ClaudeUsageTray\cache.json`. No data is sent to any third-party server.
+- Data: reads the Claude Code OAuth token from `~/.claude/.credentials.json` (read-only) and queries the `api.anthropic.com` usage endpoint every 10 minutes by default (configurable: 1–60 min). Pauses automatically while the screen is locked or the PC is idle, and caches the last snapshot locally in `%LocalAppData%\ClaudeUsageTray\cache.json`. No data is sent to any third-party server.
 - Icon themes (right-click → Tray icon):
   - **Dark** (default): dark tile, per-line colors: 0–60% yellow, 60–85% orange, 85%+ white on red.
   - **Light**: white tile, black digits.
@@ -22,7 +22,7 @@ An ultra-lightweight Windows system tray app that shows your Claude usage in a s
   update: 11:52
   ```
 - **Left-click:** refresh now (at most once every 60 seconds, paused during active 429 backoff).
-- **Right-click:** plan, email, live usage summary, Interval (5 / 10 / 15 min), Tray icon theme (Dark / Light / Custom), Colors (Back / Text), Refresh Now (forces an immediate refresh even during backoff), Run at Startup, Exit.
+- **Right-click:** plan, email, live usage summary, Interval (5 / 10 / 15 min, or scroll the mouse wheel over the row to set 1–60 min), Tray icon theme (Dark / Light / Custom), Colors (Back / Text), Refresh Now (forces an immediate refresh even during backoff), Run at Startup, Exit.
 
 To keep the icon always visible on the taskbar: Settings → Personalization → Taskbar → Other system tray icons → turn on Claude Usage Tray.
 

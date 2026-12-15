@@ -25,6 +25,20 @@ internal static class Program
             return;
         }
 
+        // --preview-menu out.png [minutes] : renders the right-click menu with sample data to a PNG and exits.
+        if (args.Length >= 2 && args[0] == "--preview-menu")
+        {
+            int mins = args.Length > 2 && int.TryParse(args[2], out var m) ? m : 10;
+            var now = DateTimeOffset.UtcNow;
+            var snap = new UiSnapshot("Claude Pro", "user@example.com",
+                new UsageSnapshot(17, now.AddHours(1).AddMinutes(8), 31, now.AddDays(5).AddHours(1)),
+                null, false, DateTimeOffset.Now, mins, true, "dark", Color.Black, Color.Yellow);
+            using var form = new TrayMenuForm(() => { }, _ => { }, _ => { }, _ => { }, () => { }, () => { });
+            using var bmp = form.RenderPreview(snap);
+            bmp.Save(args[1], System.Drawing.Imaging.ImageFormat.Png);
+            return;
+        }
+
         // --demo 17 31 : runs in the tray with fake values. No network requests; can run alongside the real app.
         UsageSnapshot? demo = null;
         if (args.Length >= 1 && args[0] == "--demo")
@@ -60,7 +74,7 @@ internal sealed class TrayContext : ApplicationContext
 {
     private const string AppName = "ClaudeUsageTray";
     private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
-    private static readonly int[] PollMinuteOptions = [5, 10, 15];
+    internal const int MinPollMinutes = 1, MaxPollMinutes = 60; // pills offer 5/10/15; mouse wheel sets any value in range
     private static readonly TimeSpan RetryInterval = TimeSpan.FromMinutes(1);
     private static readonly TimeSpan ManualCooldown = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan IdleThreshold = TimeSpan.FromMinutes(10);
@@ -113,7 +127,7 @@ internal sealed class TrayContext : ApplicationContext
         // Restore cached usage, poll interval, and any active 429 cooldown so restarts don't trigger 429s.
         if (_demo is null && LocalCache.Load() is { } cached)
         {
-            if (Array.IndexOf(PollMinuteOptions, cached.PollMinutes) >= 0) _pollMinutes = cached.PollMinutes;
+            if (cached.PollMinutes is >= MinPollMinutes and <= MaxPollMinutes) _pollMinutes = cached.PollMinutes;
             if (cached.IconTheme is "light" or "dark" or "custom") _iconStyle = cached.IconTheme;
             if (cached.CustomBg is int cb) _customBg = Color.FromArgb(255, Color.FromArgb(cb));
             if (cached.CustomFg is int cf) _customFg = Color.FromArgb(255, Color.FromArgb(cf));
@@ -245,6 +259,8 @@ internal sealed class TrayContext : ApplicationContext
 
     private void SetPollMinutes(int minutes)
     {
+        minutes = Math.Clamp(minutes, MinPollMinutes, MaxPollMinutes);
+        if (minutes == _pollMinutes) return;
         _pollMinutes = minutes;
         if (DateTimeOffset.UtcNow >= _rateLimitedUntil)
             SchedulePoll(PollInterval);
