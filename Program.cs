@@ -1,6 +1,6 @@
 // Claude Usage Tray — shows Claude usage (5-hour session and weekly) in the Windows system tray.
 // Data is fetched only from api.anthropic.com using the OAuth token in ~/.claude/.credentials.json.
-// The credentials file is READ-ONLY; the app never writes credentials anywhere.
+// When "Auto-renew Token" is on, an expired token is renewed with the refresh token and written back to that file.
 
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
@@ -9,6 +9,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.Win32;
 
 namespace ClaudeUsageTray;
@@ -32,8 +33,8 @@ internal static class Program
             var now = DateTimeOffset.UtcNow;
             var snap = new UiSnapshot("Claude Pro", "user@example.com",
                 new UsageSnapshot(17, now.AddHours(1).AddMinutes(8), 31, now.AddDays(5).AddHours(1)),
-                null, false, DateTimeOffset.Now, mins, true, "dark", Color.Black, Color.Yellow);
-            using var form = new TrayMenuForm(() => { }, _ => { }, _ => { }, _ => { }, () => { }, () => { });
+                null, false, DateTimeOffset.Now, mins, true, "dark", Color.Black, Color.Yellow, true);
+            using var form = new TrayMenuForm(() => { }, _ => { }, _ => { }, _ => { }, () => { }, () => { }, () => { });
             using var bmp = form.RenderPreview(snap);
             bmp.Save(args[1], System.Drawing.Imaging.ImageFormat.Png);
             return;
@@ -131,6 +132,7 @@ internal sealed class TrayContext : ApplicationContext
             if (cached.IconTheme is "light" or "dark" or "custom") _iconStyle = cached.IconTheme;
             if (cached.CustomBg is int cb) _customBg = Color.FromArgb(255, Color.FromArgb(cb));
             if (cached.CustomFg is int cf) _customFg = Color.FromArgb(255, Color.FromArgb(cf));
+            if (cached.AutoRenewToken is bool ar) _client.AutoRenew = ar;
             if (cached.Snapshot is not null)
             {
                 _last = cached.Snapshot;
@@ -150,6 +152,7 @@ internal sealed class TrayContext : ApplicationContext
             onSelectIconStyle: SetIconStyle,
             onPickColor: PickCustomColor,
             onToggleStartup: ToggleStartup,
+            onToggleAutoRenew: ToggleAutoRenew,
             onExit: ExitThread);
 
         _hoverTimer = new System.Windows.Forms.Timer { Interval = 100 };
@@ -419,7 +422,7 @@ internal sealed class TrayContext : ApplicationContext
     private void SaveCache()
     {
         if (_demo is not null) return;
-        LocalCache.Save(new CachedState(_last, _lastUpdated, _rateLimitedUntil, _rateLimitStreak, _pollMinutes, _iconStyle, _customBg.ToArgb(), _customFg.ToArgb()));
+        LocalCache.Save(new CachedState(_last, _lastUpdated, _rateLimitedUntil, _rateLimitStreak, _pollMinutes, _iconStyle, _customBg.ToArgb(), _customFg.ToArgb(), _client.AutoRenew));
     }
 
     private void Render()
@@ -478,7 +481,7 @@ internal sealed class TrayContext : ApplicationContext
         if (isWarning && DateTimeOffset.UtcNow < _rateLimitedUntil)
             status = $"Rate limited (~{Remaining(_rateLimitedUntil)})";
 
-        return new UiSnapshot(plan, email, _last, status, isWarning, _lastUpdated, _pollMinutes, IsStartupEnabled(), _iconStyle, _customBg, _customFg);
+        return new UiSnapshot(plan, email, _last, status, isWarning, _lastUpdated, _pollMinutes, IsStartupEnabled(), _iconStyle, _customBg, _customFg, _client.AutoRenew);
     }
 
     private void RefreshOpenPopups()
@@ -509,6 +512,15 @@ internal sealed class TrayContext : ApplicationContext
     {
         using var key = Registry.CurrentUser.OpenSubKey(RunKeyPath);
         return key?.GetValue(AppName) is string;
+    }
+
+    private void ToggleAutoRenew()
+    {
+        _client.AutoRenew = !_client.AutoRenew;
+        SaveCache();
+        RefreshOpenPopups();
+        // Turning it on while the token is expired: renew and fetch right away.
+        if (_client.AutoRenew && _error is not null && _error.StartsWith("Token")) _ = RefreshAsync(manual: true, force: true);
     }
 
     private void ToggleStartup()
@@ -777,8 +789,9 @@ internal static class Preview
 
 // --- Anthropic usage endpoint client ----------------------------------------------------------
 
-internal sealed class UsageException(string message, bool rateLimited = false, TimeSpan? retryAfter = null) : Exception(message)
+internal sealed class UsageException(string message, bool rateLimited = false, TimeSpan? retryAfter = null, bool unauthorized = false) : Exception(message)
 {
+    public bool Unauthorized { get; } = unauthorized;
     public bool RateLimited { get; } = rateLimited;
     public TimeSpan? RetryAfter { get; } = retryAfter;
 }
@@ -800,9 +813,33 @@ internal sealed class UsageClient : IDisposable
         Timeout = TimeSpan.FromSeconds(20)
     };
 
+    // Public OAuth client id of Claude Code; the refresh token was issued to it.
+    private const string ClientId = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
+    private static readonly string[] TokenUrls =
+        ["https://platform.claude.com/v1/oauth/token", "https://console.anthropic.com/v1/oauth/token"];
+
+    public bool AutoRenew { get; set; } = true;
+
     public async Task<UsageSnapshot> FetchAsync()
     {
-        string token = ReadAccessToken();
+        var cred = ReadCredentials();
+        string token = cred.AccessToken;
+        bool renewed = false;
+        if (AutoRenew && cred.ExpiresAt is { } exp && exp <= DateTimeOffset.UtcNow.AddMinutes(2))
+        {
+            token = await RenewAsync();
+            renewed = true;
+        }
+
+        try { return await FetchWithTokenAsync(token); }
+        catch (UsageException ex) when (ex.Unauthorized && AutoRenew && !renewed)
+        {
+            return await FetchWithTokenAsync(await RenewAsync());
+        }
+    }
+
+    private async Task<UsageSnapshot> FetchWithTokenAsync(string token)
+    {
 
         using var req = new HttpRequestMessage(HttpMethod.Get, UsageUrl);
         req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
@@ -812,7 +849,7 @@ internal sealed class UsageClient : IDisposable
 
         using var res = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead);
         if (res.StatusCode == HttpStatusCode.Unauthorized)
-            throw new UsageException("Token expired - open Claude Code");
+            throw new UsageException(AutoRenew ? "Token expired - claude auth login" : "Token expired - open Claude Code", unauthorized: true);
         if (res.StatusCode == HttpStatusCode.TooManyRequests)
         {
             TimeSpan? retryAfter = null;
@@ -854,7 +891,66 @@ internal sealed class UsageClient : IDisposable
         return (pct, reset);
     }
 
-    private static string ReadAccessToken()
+    private sealed record Credentials(string AccessToken, string? RefreshToken, DateTimeOffset? ExpiresAt);
+
+    /// <summary>Gets a new access token with the refresh token and writes it back to the credentials file.</summary>
+    private async Task<string> RenewAsync()
+    {
+        var cred = ReadCredentials();
+        if (cred.RefreshToken is not { Length: > 0 } rt)
+            throw new UsageException("Token expired - claude auth login", unauthorized: true);
+
+        foreach (var url in TokenUrls)
+        {
+            var body = new JsonObject { ["grant_type"] = "refresh_token", ["refresh_token"] = rt, ["client_id"] = ClientId };
+            using var req = new HttpRequestMessage(HttpMethod.Post, url)
+            {
+                Content = new StringContent(body.ToJsonString(), System.Text.Encoding.UTF8, "application/json")
+            };
+            req.Headers.UserAgent.ParseAdd("ClaudeUsageTray/1.0");
+            HttpResponseMessage res;
+            try { res = await _http.SendAsync(req); }
+            catch (HttpRequestException) { continue; }
+            using (res)
+            {
+                if (res.StatusCode == HttpStatusCode.NotFound) continue;
+                if (res.StatusCode == HttpStatusCode.TooManyRequests)
+                    throw new UsageException("Rate limited (429)", rateLimited: true);
+                if (!res.IsSuccessStatusCode)
+                    throw new UsageException("Token renew failed - claude auth login", unauthorized: true);
+
+                var json = JsonNode.Parse(await res.Content.ReadAsStringAsync());
+                string? access = json?["access_token"]?.GetValue<string>();
+                if (string.IsNullOrEmpty(access)) break;
+                string newRefresh = json?["refresh_token"]?.GetValue<string>() ?? rt;
+                long expiresIn = json?["expires_in"]?.GetValue<long>() ?? 3600;
+                WriteCredentials(access, newRefresh, DateTimeOffset.UtcNow.AddSeconds(expiresIn).ToUnixTimeMilliseconds());
+                return access;
+            }
+        }
+        throw new UsageException("Token renew failed - claude auth login", unauthorized: true);
+    }
+
+    private static void WriteCredentials(string access, string refresh, long expiresAtMs)
+    {
+        try
+        {
+            // Keep every other field (scopes, subscription type...) as Claude Code wrote it.
+            var root = JsonNode.Parse(File.ReadAllText(CredentialsPath)) as JsonObject ?? new JsonObject();
+            if (root["claudeAiOauth"] is not JsonObject oauth) root["claudeAiOauth"] = oauth = new JsonObject();
+            oauth["accessToken"] = access;
+            oauth["refreshToken"] = refresh;
+            oauth["expiresAt"] = expiresAtMs;
+            string tmp = CredentialsPath + ".tray.tmp";
+            File.WriteAllText(tmp, root.ToJsonString());
+            File.Move(tmp, CredentialsPath, overwrite: true);
+        }
+        catch { /* the new token is still used for this request */ }
+    }
+
+    private static string ReadAccessToken() => ReadCredentials().AccessToken;
+
+    private static Credentials ReadCredentials()
     {
         if (!File.Exists(CredentialsPath))
             throw new UsageException("Credentials file not found");
@@ -868,7 +964,10 @@ internal sealed class UsageClient : IDisposable
                 oauth.TryGetProperty("accessToken", out var tok) &&
                 tok.GetString() is { Length: > 0 } token)
             {
-                return token;
+                string? refresh = oauth.TryGetProperty("refreshToken", out var r) ? r.GetString() : null;
+                DateTimeOffset? exp = oauth.TryGetProperty("expiresAt", out var e) && e.ValueKind == JsonValueKind.Number && e.GetInt64() > 0
+                    ? DateTimeOffset.FromUnixTimeMilliseconds(e.GetInt64()) : null;
+                return new Credentials(token, refresh, exp);
             }
         }
         catch (Exception ex) when (ex is IOException or JsonException)
@@ -948,7 +1047,8 @@ internal sealed record CachedState(
     int PollMinutes,
     string? IconTheme = null,
     int? CustomBg = null,
-    int? CustomFg = null);
+    int? CustomFg = null,
+    bool? AutoRenewToken = null);
 
 internal static class LocalCache
 {

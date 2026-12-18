@@ -14,7 +14,8 @@ internal sealed record UiSnapshot(
     bool StartupEnabled,
     string IconStyle,
     Color CustomBg,
-    Color CustomFg);
+    Color CustomFg,
+    bool AutoRenewToken);
 
 internal static class PopupTheme
 {
@@ -367,6 +368,7 @@ internal sealed class TrayMenuForm : Form
     private readonly Action<string> _onSelectIconStyle;
     private readonly Action<string> _onPickColor;
     private readonly Action _onToggleStartup;
+    private readonly Action _onToggleAutoRenew;
     private readonly Action _onExit;
 
     private UiSnapshot? _data;
@@ -376,13 +378,14 @@ internal sealed class TrayMenuForm : Form
     private Rectangle _intervalRow;   // mouse wheel over this row adjusts the interval by 1 minute
     private int _wheelAccum;
 
-    public TrayMenuForm(Action onRefreshNow, Action<int> onSelectInterval, Action<string> onSelectIconStyle, Action<string> onPickColor, Action onToggleStartup, Action onExit)
+    public TrayMenuForm(Action onRefreshNow, Action<int> onSelectInterval, Action<string> onSelectIconStyle, Action<string> onPickColor, Action onToggleStartup, Action onToggleAutoRenew, Action onExit)
     {
         _onRefreshNow = onRefreshNow;
         _onSelectInterval = onSelectInterval;
         _onSelectIconStyle = onSelectIconStyle;
         _onPickColor = onPickColor;
         _onToggleStartup = onToggleStartup;
+        _onToggleAutoRenew = onToggleAutoRenew;
         _onExit = onExit;
 
         FormBorderStyle = FormBorderStyle.None;
@@ -435,7 +438,7 @@ internal sealed class TrayMenuForm : Form
         float s = DeviceDpi / 96f;
         int w = (int)Math.Round(268 * s);
         int usageH = _data?.Usage is not null ? 104 : 42;
-        int h = (int)Math.Round((60 + usageH + 158 + 38 + 38) * s);
+        int h = (int)Math.Round((60 + usageH + 158 + 38 + 38 + 34) * s);
         Size = new Size(w, h);
     }
 
@@ -509,6 +512,9 @@ internal sealed class TrayMenuForm : Form
                 break;
             case "startup":
                 _onToggleStartup();
+                break;
+            case "autorenew":
+                _onToggleAutoRenew();
                 break;
             case "exit":
                 Hide();
@@ -740,6 +746,13 @@ internal sealed class TrayMenuForm : Form
             PopupTheme.TextPrimary, PopupTheme.HoverBg,
             (cx, cy, c) => PopupTheme.DrawStartupIcon(g, cx, cy, 5.3f * s, c, s));
         DrawToggle(g, Width - pad - 36f * s, y + (rowH - 16f * s) / 2f, 28f * s, 16f * s, _data.StartupEnabled);
+        y += rowH + (int)Math.Round(2 * s);
+
+        // 5b. Auto-renew Token: renews an expired login token with the refresh token (no need to open Claude Code).
+        DrawActionRow(g, "autorenew", pad, y, contentW, rowH, s, "Auto-renew Token", actionFont,
+            PopupTheme.TextPrimary, PopupTheme.HoverBg,
+            (cx, cy, c) => PopupTheme.DrawRefreshIcon(g, cx, cy, 5.5f * s, c, s));
+        DrawToggle(g, Width - pad - 36f * s, y + (rowH - 16f * s) / 2f, 28f * s, 16f * s, _data.AutoRenewToken);
         y += rowH + (int)Math.Round(6 * s);
 
         // Divider
