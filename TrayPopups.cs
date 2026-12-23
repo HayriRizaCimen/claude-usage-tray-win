@@ -109,17 +109,32 @@ internal static class PopupTheme
         return new Point(x, y);
     }
 
+    private static Color Blend(Color c, Color bg, float amount) => Color.FromArgb(
+        (int)(c.R * amount + bg.R * (1 - amount)),
+        (int)(c.G * amount + bg.G * (1 - amount)),
+        (int)(c.B * amount + bg.B * (1 - amount)));
+
+    /// <summary>
+    /// Draws label, percent, reset time and bar. The primary row (5h session) is larger with a thick bar;
+    /// the secondary row (weekly) is thinner and dimmed unless it reaches the warning level.
+    /// </summary>
     public static void DrawUsageRow(
         Graphics g, int x, int y, int w, float s, Color surfaceBg,
         string label, double? pct, DateTimeOffset? resetsAt,
-        Font labelFont, Font pctFont, Font metaFont)
+        Font labelFont, Font pctFont, Font metaFont, bool primary)
     {
+        using var bigLabel = primary ? new Font(UiFontName, 9.5f, FontStyle.Bold) : null;
+        using var bigPct = primary ? new Font(UiFontName, 12f, FontStyle.Bold) : null;
+        labelFont = bigLabel ?? labelFont;
+        pctFont = bigPct ?? pctFont;
+
         string pctText = pct is double v ? $"{Math.Round(v):0}%" : "—";
         string resetText = FormatRemaining(resetsAt);
         Color accent = UsageColor(pct);
+        if (!primary && pct is null or < 60) accent = Blend(accent, surfaceBg, 0.65f);
 
-        int textH = (int)Math.Round(18 * s);
-        TextRenderer.DrawText(g, label, labelFont, new Rectangle(x, y, w / 2, textH), TextSecondary, surfaceBg,
+        int textH = (int)Math.Round((primary ? 22 : 18) * s);
+        TextRenderer.DrawText(g, label, labelFont, new Rectangle(x, y, w / 2, textH), primary ? TextPrimary : TextSecondary, surfaceBg,
             BaseFlags | TextFormatFlags.VerticalCenter);
 
         string metaStr = resetText == "—" ? "" : $" · {resetText}";
@@ -137,8 +152,8 @@ internal static class PopupTheme
         }
 
         // Crisp rounded progress bar
-        int barY = y + (int)Math.Round(20 * s);
-        float barH = Math.Max(4f, (float)Math.Round(4.5f * s));
+        int barY = y + (int)Math.Round((primary ? 24 : 20) * s);
+        float barH = (float)Math.Round((primary ? 9f : 3f) * s);
         var trackRect = new RectangleF(x, barY, w, barH);
         using var bTrack = new SolidBrush(TrackBg);
         FillRoundedRect(g, bTrack, trackRect, barH / 2f);
@@ -320,11 +335,22 @@ internal sealed class HoverCardForm : Form
         Invalidate();
     }
 
+    /// <summary>Renders the card off-screen with the given data (used by --preview-hover).</summary>
+    public Bitmap RenderPreview(UiSnapshot data)
+    {
+        _data = data;
+        UpdateSize();
+        var bmp = new Bitmap(Width, Height);
+        using var g = Graphics.FromImage(bmp);
+        OnPaint(new PaintEventArgs(g, new Rectangle(Point.Empty, Size)));
+        return bmp;
+    }
+
     private void UpdateSize()
     {
         float s = DeviceDpi / 96f;
         int w = (int)Math.Round(236 * s);
-        int h = _data?.Usage is not null ? (int)Math.Round(110 * s) : (int)Math.Round(44 * s);
+        int h = _data?.Usage is not null ? (int)Math.Round(119 * s) : (int)Math.Round(44 * s);
         if (Size.Width != w || Size.Height != h) Size = new Size(w, h);
     }
 
@@ -349,9 +375,9 @@ internal sealed class HoverCardForm : Form
 
         if (_data.Usage is { } u)
         {
-            PopupTheme.DrawUsageRow(g, pad, pad, contentW, s, PopupTheme.Bg, "5h session", u.SessionPercent, u.SessionResetsAt, labelFont, pctFont, metaFont);
-            PopupTheme.DrawUsageRow(g, pad, pad + (int)Math.Round(34 * s), contentW, s, PopupTheme.Bg, "Weekly", u.WeeklyPercent, u.WeeklyResetsAt, labelFont, pctFont, metaFont);
-            PopupTheme.DrawStatusLine(g, pad, pad + (int)Math.Round(68 * s), contentW, (int)Math.Round(18 * s), s, PopupTheme.Bg, _data, metaFont);
+            PopupTheme.DrawUsageRow(g, pad, pad, contentW, s, PopupTheme.Bg, "5h session", u.SessionPercent, u.SessionResetsAt, labelFont, pctFont, metaFont, primary: true);
+            PopupTheme.DrawUsageRow(g, pad, pad + (int)Math.Round(43 * s), contentW, s, PopupTheme.Bg, "Weekly", u.WeeklyPercent, u.WeeklyResetsAt, labelFont, pctFont, metaFont, primary: false);
+            PopupTheme.DrawStatusLine(g, pad, pad + (int)Math.Round(76 * s), contentW, (int)Math.Round(18 * s), s, PopupTheme.Bg, _data, metaFont);
         }
         else
         {
@@ -437,7 +463,7 @@ internal sealed class TrayMenuForm : Form
     {
         float s = DeviceDpi / 96f;
         int w = (int)Math.Round(268 * s);
-        int usageH = _data?.Usage is not null ? 104 : 42;
+        int usageH = _data?.Usage is not null ? 113 : 42;
         int h = (int)Math.Round((60 + usageH + 158 + 38 + 38 + 34) * s);
         Size = new Size(w, h);
     }
@@ -611,7 +637,7 @@ internal sealed class TrayMenuForm : Form
         y += emailH + (int)Math.Round(10 * s);
 
         // 2. Inner Usage Card
-        int cardH = _data.Usage is not null ? (int)Math.Round(98 * s) : (int)Math.Round(38 * s);
+        int cardH = _data.Usage is not null ? (int)Math.Round(107 * s) : (int)Math.Round(38 * s);
         var cardRect = new RectangleF(pad, y, contentW, cardH);
         using (var bCard = new SolidBrush(PopupTheme.CardBg))
             PopupTheme.FillRoundedRect(g, bCard, cardRect, 7f * s);
@@ -621,10 +647,10 @@ internal sealed class TrayMenuForm : Form
         if (_data.Usage is { } u)
         {
             PopupTheme.DrawUsageRow(g, pad + innerPad, y + (int)Math.Round(8 * s), innerW, s, PopupTheme.CardBg,
-                "5h session", u.SessionPercent, u.SessionResetsAt, labelFont, pctFont, emailFont);
-            PopupTheme.DrawUsageRow(g, pad + innerPad, y + (int)Math.Round(41 * s), innerW, s, PopupTheme.CardBg,
-                "Weekly", u.WeeklyPercent, u.WeeklyResetsAt, labelFont, pctFont, emailFont);
-            PopupTheme.DrawStatusLine(g, pad + innerPad, y + (int)Math.Round(74 * s), innerW, (int)Math.Round(18 * s),
+                "5h session", u.SessionPercent, u.SessionResetsAt, labelFont, pctFont, emailFont, primary: true);
+            PopupTheme.DrawUsageRow(g, pad + innerPad, y + (int)Math.Round(51 * s), innerW, s, PopupTheme.CardBg,
+                "Weekly", u.WeeklyPercent, u.WeeklyResetsAt, labelFont, pctFont, emailFont, primary: false);
+            PopupTheme.DrawStatusLine(g, pad + innerPad, y + (int)Math.Round(83 * s), innerW, (int)Math.Round(18 * s),
                 s, PopupTheme.CardBg, _data, emailFont);
         }
         else

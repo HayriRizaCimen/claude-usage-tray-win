@@ -26,14 +26,22 @@ internal static class Program
             return;
         }
 
-        // --preview-menu out.png [minutes] : renders the right-click menu with sample data to a PNG and exits.
-        if (args.Length >= 2 && args[0] == "--preview-menu")
+        // --preview-menu / --preview-hover out.png [minutes] : renders the right-click menu or the hover card
+        // with sample data to a PNG and exits.
+        if (args.Length >= 2 && args[0] is "--preview-menu" or "--preview-hover")
         {
             int mins = args.Length > 2 && int.TryParse(args[2], out var m) ? m : 10;
             var now = DateTimeOffset.UtcNow;
             var snap = new UiSnapshot("Claude Pro", "user@example.com",
                 new UsageSnapshot(17, now.AddHours(1).AddMinutes(8), 31, now.AddDays(5).AddHours(1)),
                 null, false, DateTimeOffset.Now, mins, true, "dark", Color.Black, Color.Yellow, true);
+            if (args[0] == "--preview-hover")
+            {
+                using var card = new HoverCardForm();
+                using var cardBmp = card.RenderPreview(snap);
+                cardBmp.Save(args[1], System.Drawing.Imaging.ImageFormat.Png);
+                return;
+            }
             using var form = new TrayMenuForm(() => { }, _ => { }, _ => { }, _ => { }, () => { }, () => { }, () => { });
             using var bmp = form.RenderPreview(snap);
             bmp.Save(args[1], System.Drawing.Imaging.ImageFormat.Png);
