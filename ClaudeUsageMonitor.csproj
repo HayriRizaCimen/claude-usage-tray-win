@@ -12,7 +12,7 @@
     <Product>Claude Usage Tray</Product>
     <ApplicationIcon>app.ico</ApplicationIcon>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
-    <Version>1.0.0</Version>
+    <Version>1.3.0</Version>
 
     <!-- Single-file .exe -->
     <PublishSingleFile>true</PublishSingleFile>
