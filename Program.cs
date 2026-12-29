@@ -566,8 +566,46 @@ internal sealed class TrayContext : ApplicationContext
 /// <summary>Tray icon: dark rounded tile with digits filling the tile, or a spinner.</summary>
 internal sealed class TrayTile : IDisposable
 {
-    /// <summary>Digit font. Falls back to the next candidate if not found.</summary>
-    public static FontFamily DigitFont { get; set; } = PickFont("Segoe UI Semibold", "Segoe UI", "Arial");
+    /// <summary>Digit font chosen with --font; null (default) draws the built-in pixel digits.</summary>
+    public static FontFamily? DigitFont { get; set; }
+
+    /// <summary>Used for symbols and for tile sizes where the pixel digits don't fit well.</summary>
+    private static readonly FontFamily FallbackFont = PickFont("Segoe UI Semibold", "Segoe UI", "Arial");
+
+    // Hand-drawn digits, one string per pixel row. Scaled fonts turn into gray smudges at this size.
+    // Two heights: the 6 px set leaves a 1 px margin on a 16 px tile, the 7 px set is for tiles with more room.
+    private static readonly string[][] PixelDigits6 =
+    [
+        [".##.", "#..#", "#..#", "#..#", "#..#", ".##."], // 0
+        [".#.", "##.", ".#.", ".#.", ".#.", "###"],       // 1
+        [".##.", "#..#", "...#", "..#.", ".#..", "####"], // 2
+        ["###.", "...#", ".##.", "...#", "...#", "###."], // 3
+        ["#..#", "#..#", "#..#", "####", "...#", "...#"], // 4 (open top, so the extra weight does not fill it in)
+        ["####", "#...", "###.", "...#", "...#", "###."], // 5
+        [".##.", "#...", "###.", "#..#", "#..#", ".##."], // 6
+        ["####", "...#", "..#.", "..#.", ".#..", ".#.."], // 7
+        [".##.", "#..#", ".##.", "#..#", "#..#", ".##."], // 8
+        [".##.", "#..#", "#..#", ".###", "...#", ".##."], // 9
+    ];
+    private static readonly string[][] PixelDigits7 =
+    [
+        [".##.", "#..#", "#..#", "#..#", "#..#", "#..#", ".##."], // 0
+        [".#.", "##.", ".#.", ".#.", ".#.", ".#.", "###"],        // 1
+        [".##.", "#..#", "...#", "..#.", ".#..", "#...", "####"], // 2
+        ["###.", "...#", "...#", ".##.", "...#", "...#", "###."], // 3
+        ["#..#", "#..#", "#..#", "####", "...#", "...#", "...#"], // 4
+        ["####", "#...", "###.", "...#", "...#", "#..#", ".##."], // 5
+        [".##.", "#...", "#...", "###.", "#..#", "#..#", ".##."], // 6
+        ["####", "...#", "...#", "..#.", "..#.", ".#..", ".#.."], // 7
+        [".##.", "#..#", "#..#", ".##.", "#..#", "#..#", ".##."], // 8
+        [".##.", "#..#", "#..#", ".###", "...#", "...#", ".##."], // 9
+    ];
+
+    /// <summary>
+    /// Extra stroke weight for the pixel digits: opacity of the column added to the right of each stroke.
+    /// 0 = thin, 255 = strokes twice as thick (which starts to fill in 0, 6 and 8).
+    /// </summary>
+    private const int PixelWeightAlpha = 89;
 
     private readonly NotifyIcon _icon;
     private IntPtr _handle = IntPtr.Zero;
@@ -598,17 +636,28 @@ internal sealed class TrayTile : IDisposable
 
     /// <summary>
     /// Draws 1 or 2 lines stacked. No top/bottom padding: digits span the full tile height,
-    /// with only a 1 px gap between the two lines. All lines use the same scale.
+    /// with a small gap between the two lines. All lines use the same scale.
+    /// A null font draws the built-in pixel digits.
     /// </summary>
-    public static Bitmap RenderLines(Size size, Color background, FontFamily font, (string Text, Color Color)[] lines)
+    public static Bitmap RenderLines(Size size, Color background, FontFamily? font, (string Text, Color Color)[] lines)
     {
+        if (font is null && RenderPixelLines(size, background, lines) is { } pixel) return pixel;
+        font ??= FallbackFont;
+
         var bmp = NewCanvas(size, background, out var g);
         using (g)
         {
             int n = lines.Length;
             float padX = Math.Max(1f, size.Width / 16f);
-            float gap = n > 1 ? Math.Max(1f, size.Height / 16f) : 0f;
-            float bandH = n == 1 ? size.Height * 0.78f : (size.Height - gap * (n - 1)) / n;
+            // The gap must start and end on whole pixels. A 1 px gap on a 16 px tile put both edges on half pixels,
+            // so anti-aliasing filled it and the digits looked joined. Keeping (height - gap) even avoids that.
+            int gap = 0;
+            if (n > 1)
+            {
+                gap = Math.Max(1, (int)Math.Round(size.Height / 16f));
+                if ((size.Height - gap) % 2 != 0) gap++;
+            }
+            float bandH = n == 1 ? size.Height * 0.78f : (size.Height - gap * (n - 1)) / (float)n;
             float maxW = size.Width - 2 * padX;
 
             var paths = new GraphicsPath[n];
@@ -638,14 +687,7 @@ internal sealed class TrayTile : IDisposable
                         Color fg = lines[i].Color;
                         if (fg == TrayContext.DigitCritical)
                         {
-                            // Critical: red band behind this line, white digits (matches the popup's red accent).
-                            float top = size.Height * i / (float)n;
-                            float h = size.Height / (float)n;
-                            using var tile = RoundedRect(new RectangleF(0, 0, size.Width, size.Height), size.Width / 5f);
-                            using var bandBrush = new SolidBrush(TrayContext.CriticalBg);
-                            g.SetClip(tile);
-                            g.FillRectangle(bandBrush, 0f, top, size.Width, h);
-                            g.ResetClip();
+                            FillCriticalBand(g, size, i, n);
                             fg = Color.White;
                         }
                         using var brush = new SolidBrush(fg);
@@ -659,6 +701,82 @@ internal sealed class TrayTile : IDisposable
             }
         }
         return bmp;
+    }
+
+    /// <summary>
+    /// Draws two lines of digits with the pixel font at a whole-number scale, so every edge is sharp.
+    /// Returns null for other text, or when the digits would fill too little of the tile (e.g. 24 px icons).
+    /// </summary>
+    private static Bitmap? RenderPixelLines(Size size, Color background, (string Text, Color Color)[] lines)
+    {
+        if (lines.Length != 2 || lines.Any(l => l.Text.Length == 0 || l.Text.Any(c => c is < '0' or > '9'))) return null;
+
+        // Glyph widths are the same in both sets.
+        static int WidthOf(string text, int spacing = 1) =>
+            text.Sum(c => PixelDigits7[c - '0'][0].Length) + (text.Length - 1) * spacing;
+
+        // Rows needed per scale step: two lines, 2 px between them, and 1 px at the top and bottom edges.
+        int maxScaleX = size.Width / lines.Max(l => WidthOf(l.Text));
+        int scale7 = Math.Min(size.Height / (2 * 7 + 4), maxScaleX);
+        int scale6 = Math.Min(size.Height / (2 * 6 + 4), maxScaleX);
+        bool use7 = 7 * scale7 >= 6 * scale6;
+        var digits = use7 ? PixelDigits7 : PixelDigits6;
+        int rows = use7 ? 7 : 6;
+        int scale = use7 ? scale7 : scale6;
+        int digitH = rows * scale;
+        if (scale < 1 || digitH < size.Height / 2 * 0.7f) return null;
+
+        // The extra weight needs one more column per digit. "100" has no room for it on a 16 px tile, so it stays thin.
+        bool weighted = lines.All(l => (WidthOf(l.Text, 2) + 1) * scale <= size.Width - 2 * scale);
+        int spacing = weighted ? 2 : 1;
+
+        var bmp = NewCanvas(size, background, out var g);
+        using (g)
+        {
+            for (int i = 0; i < 2; i++)
+            {
+                Color fg = lines[i].Color;
+                if (fg == TrayContext.DigitCritical)
+                {
+                    FillCriticalBand(g, size, i, 2);
+                    fg = Color.White;
+                }
+
+                // Both lines sit 1 px (scaled) away from the middle.
+                int gap = 2 * scale;
+                int top = (size.Height - 2 * digitH - gap) / 2 + i * (digitH + gap);
+                // Center the solid strokes only: counting the faint weight column made the digits look shifted to the left.
+                int x = (size.Width - WidthOf(lines[i].Text, spacing) * scale) / 2;
+                using var brush = new SolidBrush(fg);
+                using var weightBrush = new SolidBrush(Color.FromArgb(PixelWeightAlpha, fg));
+                foreach (char c in lines[i].Text)
+                {
+                    var glyph = digits[c - '0'];
+                    for (int r = 0; r < rows; r++)
+                        for (int col = 0; col < glyph[r].Length; col++)
+                        {
+                            if (glyph[r][col] != '#') continue;
+                            g.FillRectangle(brush, x + col * scale, top + r * scale, scale, scale);
+                            bool strokeEnds = col + 1 == glyph[r].Length || glyph[r][col + 1] != '#';
+                            if (weighted && strokeEnds)
+                                g.FillRectangle(weightBrush, x + (col + 1) * scale, top + r * scale, scale, scale);
+                        }
+                    x += (glyph[0].Length + spacing) * scale;
+                }
+            }
+        }
+        return bmp;
+    }
+
+    /// <summary>Critical: red band behind this line, clipped to the rounded tile (matches the popup's red accent).</summary>
+    private static void FillCriticalBand(Graphics g, Size size, int line, int lineCount)
+    {
+        float h = size.Height / (float)lineCount;
+        using var tile = RoundedRect(new RectangleF(0, 0, size.Width, size.Height), size.Width / 5f);
+        using var bandBrush = new SolidBrush(TrayContext.CriticalBg);
+        g.SetClip(tile);
+        g.FillRectangle(bandBrush, 0f, h * line, size.Width, h);
+        g.ResetClip();
     }
 
     /// <summary>Rotating arc shown while a refresh is in progress.</summary>
@@ -731,13 +849,13 @@ internal static class Preview
 {
     /// <summary>
     /// Usage: ClaudeUsageTray.exe --preview out.png ["Font 1" "Font 2" ...]
-    /// One row per font; columns are sample values and the spinner, on a taskbar-blue background.
+    /// One row per font ("Pixel" is the built-in default); columns are sample values and the spinner, on a taskbar-blue background.
     /// Each icon is drawn at the real 16 px size and scaled up pixel by pixel; the actual size is shown on the right.
     /// </summary>
     public static void WritePng(string outPath, string[] fonts)
     {
         if (fonts.Length == 0)
-            fonts = ["Segoe UI Semilight", "Segoe UI", "Segoe UI Light", "Arial", "Calibri", "Bahnschrift Light", "Bahnschrift Light Condensed"];
+            fonts = ["Pixel", "Segoe UI Semilight", "Segoe UI", "Segoe UI Light", "Arial", "Calibri", "Bahnschrift Light", "Bahnschrift Light Condensed"];
 
         var samples = new (double s, double w)[] { (17, 31), (65, 40), (92, 88), (100, 100), (5, 9) };
         var iconSize = new Size(16, 16);
@@ -759,8 +877,8 @@ internal static class Preview
         int y = 20;
         foreach (var name in fonts)
         {
-            FontFamily family;
-            try { family = new FontFamily(name); }
+            FontFamily? family = null; // "Pixel" = built-in digits
+            try { if (name != "Pixel") family = new FontFamily(name); }
             catch (ArgumentException) { g.DrawString($"{name} (not installed)", labelFont, Brushes.Gray, 12, y + cell / 2 - 8); y += rowH; continue; }
 
             g.DrawString(name, labelFont, Brushes.White, 12, y + cell / 2 - 8);
@@ -787,7 +905,7 @@ internal static class Preview
                 x += 22;
                 bmp.Dispose();
             }
-            family.Dispose();
+            family?.Dispose();
             y += rowH;
         }
 
