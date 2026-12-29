@@ -25,8 +25,8 @@ To keep the icon always visible on the taskbar: Settings → Personalization →
 ### Preview modes (no network requests)
 
 ```powershell
-# Render sample icons to a PNG (optionally with a list of fonts)
-ClaudeUsageTray.exe --preview preview.png "Segoe UI Semibold" "Consolas"
+# Render sample icons to a PNG (optionally with a list of fonts; "Pixel" is the built-in default)
+ClaudeUsageTray.exe --preview preview.png Pixel "Segoe UI Semibold"
 
 # Render the right-click menu or the hover card with sample data to a PNG
 ClaudeUsageTray.exe --preview-menu menu.png
